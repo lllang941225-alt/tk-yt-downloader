@@ -1,0 +1,16 @@
+# Output folder for downloaded videos
+output_dir=E:\VideoDownloaded
+
+# Max resolution height: 720 / 1080 / 1440 / 2160
+max_height=1080
+
+# Proxy: leave empty if v2rayN TUN mode is ON.
+# If TUN is OFF, set: proxy=socks5://127.0.0.1:10808
+proxy=
+
+# Cookies from browser: leave empty for public videos.
+# For login-only videos set one of: chrome / edge / firefox
+cookies_browser=
+
+# Check for software updates on startup: 1 = on, 0 = off
+auto_update=1
