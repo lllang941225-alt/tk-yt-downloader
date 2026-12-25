@@ -64,7 +64,7 @@ function collectSettings() {
     cookiesBrowser: $('cmbCookies').value,
     autoUpdate: $('chkAutoUpdate').checked,
     retryEnabled: $('chkRetry').checked,
-    retryIntervalSec: Math.max(1, Math.min(600, Number($('numRetryInterval').value) || 5)),
+    retryIntervalSec: Math.max(1, Math.min(600, Number($('numRetryInterval').value) || 60)),
     retryMax: Math.max(0, Math.min(99,
       $('numRetryMax').value === '' ? 3 : Math.floor(Number($('numRetryMax').value) || 0))),
     watchClipboard: $('chkClipboard').checked,
@@ -439,7 +439,7 @@ async function init() {
   $('txtProxy').value = settings.proxy || '';
   $('chkAutoUpdate').checked = settings.autoUpdate !== false;
   $('chkRetry').checked = settings.retryEnabled !== false;
-  $('numRetryInterval').value = settings.retryIntervalSec || 5;
+  $('numRetryInterval').value = settings.retryIntervalSec || 60;
   $('numRetryMax').value = settings.retryMax ?? 3;
   $('chkClipboard').checked = !!settings.watchClipboard;
   $('numLimit').value = settings.limit || 50;

@@ -42,7 +42,8 @@ function defaultSettings() {
     cookiesBrowser: 'chrome', // 默认固定 chrome
     autoUpdate: true,
     retryEnabled: true, // 下载/解析失败自动重试
-    retryIntervalSec: 5, // 重试间隔（秒）
+    retryIntervalSec: 60, // 重试间隔（秒），默认一分钟
+    retryIntervalDefault60: true, // v5.0.4 一次性迁移标记
     retryMax: 3, // 最多重试次数，0=不限（慎用）
     theme: 'macos',
     mode: 'link',
@@ -80,7 +81,14 @@ function importLegacyConfig() {
 function loadSettings() {
   const f = path.join(userData(), 'settings.json');
   try {
-    settings = { ...defaultSettings(), ...JSON.parse(fs.readFileSync(f, 'utf8')) };
+    const saved = JSON.parse(fs.readFileSync(f, 'utf8'));
+    settings = { ...defaultSettings(), ...saved };
+    // v5.0.4：旧默认 5 秒一次性迁移为 60 秒（之后用户手动改回 5 不再覆盖）
+    if (!saved.retryIntervalDefault60) {
+      if (saved.retryIntervalSec === 5) settings.retryIntervalSec = 60;
+      settings.retryIntervalDefault60 = true;
+      saveSettings();
+    }
   } catch {
     settings = importLegacyConfig() || defaultSettings();
     saveSettings();
