@@ -5,9 +5,11 @@ contextBridge.exposeInMainWorld('api', {
   getState: () => ipcRenderer.invoke('state:get'),
   saveSettings: (patch) => ipcRenderer.invoke('settings:save', patch),
   pickFolder: () => ipcRenderer.invoke('folder:pick'),
+  pickCookiesFile: () => ipcRenderer.invoke('cookies:pick'),
+  taskMenu: (url) => ipcRenderer.invoke('task:menu', url),
   openFolder: () => ipcRenderer.invoke('folder:open'),
-  extract: (urls, limit, mode, force) => ipcRenderer.invoke('extract', { urls, limit, mode, force }),
-  startDownload: (links, mode, limit) => ipcRenderer.invoke('download:start', { links, mode, limit }),
+  extract: (urls, limit, mode, force, opts) => ipcRenderer.invoke('extract', { urls, limit, mode, force, opts }),
+  startDownload: (links, mode, limit, opts) => ipcRenderer.invoke('download:start', { links, mode, limit, opts }),
   stopDownload: () => ipcRenderer.invoke('download:stop'),
   cancelExtract: (url) => ipcRenderer.invoke('extract:cancel', url),
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
@@ -21,7 +23,7 @@ contextBridge.exposeInMainWorld('api', {
     const allowed = ['status', 'log', 'download:destination', 'download:progress',
       'download:skipped', 'download:error-line', 'download:done',
       'update:available', 'update:progress', 'window:maximized', 'extract:progress', 'extract:enrich',
-      'extract:row', 'extract:error', 'download:stage'];
+      'extract:row', 'extract:error', 'download:stage', 'task:delete', 'task:retry-source'];
     if (allowed.includes(channel)) ipcRenderer.on(channel, (_e, data) => fn(data));
   },
 });

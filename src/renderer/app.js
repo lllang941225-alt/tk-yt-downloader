@@ -99,6 +99,7 @@ function collectSettings() {
     fragments: Math.max(1, Math.min(16, Number($('numFrag').value) || 4)),
     proxy: $('txtProxy').value.trim(),
     cookiesBrowser: $('cmbCookies').value,
+    cookiesFile: $('txtCookiesFile').value.trim(),
     autoUpdate: $('chkAutoUpdate').checked,
     retryEnabled: $('chkRetry').checked,
     retryIntervalSec: Math.max(1, Math.min(600, Number($('numRetryInterval').value) || 60)),
@@ -254,7 +255,7 @@ function renderTasks() {
             : (t.state === 'paused' || t.state === 'failed')
               ? `<button class="icon-btn" data-act="resume" data-url="${esc(t.url)}" title="继续">▶</button>${del}`
               : t.state === 'waiting' ? del : '';
-      return `<div class="item">
+      return `<div class="item" data-item-url="${esc(t.url)}">
         <input type="checkbox" data-check="${esc(t.url)}" ${t.checked !== false ? 'checked' : ''}>
         ${t.thumb ? `<img class="thumb" src="${esc(t.thumb)}" loading="lazy" onerror="this.style.visibility='hidden'">` : '<div class="thumb" style="width:84px;height:48px"></div>'}
         <div class="meta">
@@ -273,6 +274,12 @@ function renderTasks() {
         updateSelBtn();
       });
     });
+    box.querySelectorAll('.item').forEach((el) => {
+      el.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        window.api.taskMenu(el.dataset.itemUrl);
+      });
+    });
     box.querySelectorAll('[data-act]').forEach((b) => {
       b.addEventListener('click', () => {
         const t = tasks.find((x) => x.url === b.dataset.url);
@@ -288,14 +295,7 @@ function renderTasks() {
           writeLog('已取消解析：' + t.url);
           renderTasks();
         } else if (b.dataset.act === 'delete') {
-          clearRetryTimer(t); // 删除的不重试
-          if (t === currentTask && t.state === 'downloading') {
-            deleteRequested = true;
-            window.api.stopDownload();
-          }
-          tasks = tasks.filter((x) => x !== t);
-          persistDone();
-          renderTasks();
+          deleteTask(t);
         } else { // 手动继续：重试次数清零重新算
           clearRetryTimer(t);
           t.retryCount = 0;
@@ -306,6 +306,16 @@ function renderTasks() {
     });
   }
   updateSelBtn();
+}
+function deleteTask(t) {
+  clearRetryTimer(t); // 删除的不重试
+  if (t === currentTask && t.state === 'downloading') {
+    deleteRequested = true;
+    window.api.stopDownload();
+  }
+  tasks = tasks.filter((x) => x !== t);
+  persistDone();
+  renderTasks();
 }
 function updateSelBtn() {
   const n = tasks.filter((t) => t.checked !== false &&
@@ -370,7 +380,8 @@ async function runQueue() {
     deleteRequested = false;
     next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
     renderTasks();
-    const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link', Number($('numLimit').value) || 50);
+    const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link',
+      Number($('numLimit').value) || 50, { useSourceCookies: !!next.useSourceCookies });
     if (deleteRequested) { /* 已删除，不回写状态、不重试 */ }
     else if (pauseRequested) next.state = 'paused'; // 手动暂停不重试
     else if (r.skipped) {
@@ -440,7 +451,7 @@ async function doExtract(urlsArg, opts) {
     setStatus(`正在解析：还剩 ${left}/${urls.length} 条 · 已用 ${Math.round((Date.now() - t0) / 1000)} 秒（单条 60 秒超时自动重试）`);
     if (left) renderTasks(); // 刷新每条的已用秒数
   }, 1000);
-  const r = await window.api.extract(urls, limit, mode, !!(opts && opts.force));
+  const r = await window.api.extract(urls, limit, mode, !!(opts && opts.force), { useSourceCookies: !!(opts && opts.useSourceCookies) });
   clearInterval(tick);
   $('btnExtract').disabled = false;
   $('btnExtract').textContent = '提 取';
@@ -528,6 +539,9 @@ async function init() {
   $('cmbFormat').value = settings.format || 'mp4';
   $('numFrag').value = settings.fragments || 4;
   $('cmbCookies').value = settings.cookiesBrowser ?? '';
+  $('txtCookiesFile').value = settings.cookiesFile || '';
+  $('cookiesFileRow').style.display = $('cmbCookies').value === 'file' ? 'block' : 'none';
+
   $('txtProxy').value = settings.proxy || '';
   $('chkAutoUpdate').checked = settings.autoUpdate !== false;
   $('chkRetry').checked = settings.retryEnabled !== false;
@@ -619,6 +633,17 @@ async function init() {
   });
   $('txtMinViews').addEventListener('input', renderTasks);
   $('cmbTimeRange').addEventListener('change', renderTasks);
+  $('cmbCookies').addEventListener('change', () => {
+    $('cookiesFileRow').style.display = $('cmbCookies').value === 'file' ? 'block' : 'none';
+  });
+  $('btnPickCookies').addEventListener('click', async () => {
+    const r = await window.api.pickCookiesFile();
+    if (!r) return;
+    $('txtCookiesFile').value = r.path;
+    queueSave();
+    if (r.warning) alert(r.warning);
+    else writeLog('Cookies 文件已选：' + r.path + '（需登录视频用它下载，关了浏览器也能下）');
+  });
   $('btnBrowse').addEventListener('click', async () => {
     const dir = await window.api.pickFolder();
     if (dir) { $('txtOut').value = dir; queueSave(); }
@@ -657,6 +682,26 @@ async function init() {
   $('cmbQuality').addEventListener('change', renderTasks);
   $('cmbFormat').addEventListener('change', renderTasks);
 
+  window.api.on('task:retry-source', ({ url, count }) => {
+    const t = tasks.find((x) => x.url === url);
+    if (!t) return;
+    writeLog(`已打开源网页刷新状态（抓到 ${count} 条 Cookies），自动重试：${t.title}`);
+    clearRetryTimer(t);
+    t.retryCount = 0;
+    t.useSourceCookies = true;
+    if (t.state === 'done' || t.state === 'skipped') { renderTasks(); return; }
+    if (t.retryKind === 'parse' && t.state === 'failed') {
+      doExtract([t.url], { force: true, useSourceCookies: true });
+    } else {
+      t.state = 'waiting';
+      renderTasks();
+      runQueue();
+    }
+  });
+  window.api.on('task:delete', (url) => {
+    const t = tasks.find((x) => x.url === url);
+    if (t) deleteTask(t);
+  });
   window.api.on('status', setStatus);
   window.api.on('log', writeLog);
   window.api.on('download:destination', () => {});

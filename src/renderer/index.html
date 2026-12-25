@@ -70,7 +70,7 @@
       <input type="text" class="search" id="txtSearch" placeholder="搜索标题 / 作者">
       <label class="switch-row"><input type="checkbox" id="chkClipboard">监视系统剪贴板</label>
     </div>
-    <div class="hint">提取后勾选点「下载选中」，或直接下载；每条可单独暂停/继续</div>
+    <div class="hint">提取后勾选点「下载选中」，或直接下载；每条可单独暂停/继续；下载不了右键条目「打开源网页并重试」</div>
     <div class="results" id="results"><div class="empty">还没有任务，贴链接点「提取」或「+ 粘贴URL」</div></div>
   </div>
   <div class="card">
@@ -98,6 +98,7 @@
         <select id="cmbCookies">
           <option value="">不用</option><option value="chrome">chrome</option>
           <option value="edge">edge</option><option value="firefox">firefox</option>
+          <option value="file">文件（cookies.txt）</option>
         </select></div>
       <div class="field"><label>代理</label>
         <input type="text" id="txtProxy" placeholder="开 TUN 留空"></div>
@@ -107,6 +108,14 @@
         <input type="number" id="numRetryInterval" min="1" max="600" value="60"></div>
       <div class="field"><label>最多重试次数（0=不限，慎用）</label>
         <input type="number" id="numRetryMax" min="0" max="99" value="3"></div>
+    </div>
+    <div id="cookiesFileRow" style="display:none;margin-top:12px">
+      <div class="row">
+        <label class="f">Cookies 文件</label>
+        <input type="text" id="txtCookiesFile" class="grow" readonly placeholder="还没选 cookies.txt 文件">
+        <button class="btn small" id="btnPickCookies">选择 cookies.txt</button>
+      </div>
+      <div class="hint" style="margin-top:8px">导出方法：Chrome 装扩展「Get cookies.txt LOCALLY」，打开 YouTube 页面点扩展图标导出 cookies.txt，再在这里选进来。选了文件就用它下载需登录/限制视频，关了浏览器也能下，不受 Chrome 锁文件影响。cookies.txt 含你的登录状态，别发给别人。</div>
     </div>
     <div class="hint" style="margin-top:10px">下载或解析失败后，隔上面秒数自动重试，下载接着已下的进度续传；手动暂停、取消、删除的不会重试。最多重试次数填 0 是不限次数，链接本身坏了会一直重试，慎用。</div>
     <div class="row" style="margin-top:14px">

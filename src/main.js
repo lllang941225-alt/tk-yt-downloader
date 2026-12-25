@@ -5,7 +5,7 @@
 // 代理、Cookies 浏览器（默认不用）、更新内核、在线更新。
 // 引擎 yt-dlp/ffmpeg/deno 首次运行自动下载到 userData/bin；
 // 老版 config.txt/archive.txt/bin 若在程序目录旁存在则兼容读取。
-const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, clipboard, nativeImage, net: electronNet } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, clipboard, nativeImage, session, net: electronNet } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -43,7 +43,8 @@ function defaultSettings() {
     format: 'mp4',
     fragments: 8,
     proxy: '',
-    cookiesBrowser: '', // 默认不用 Cookies（v5.0.6 起，覆盖旧默认 chrome）
+    cookiesBrowser: '', // 默认不用 Cookies（v5.0.6 起）；'file'=用 cookies.txt 文件（v5.0.8）
+    cookiesFile: '', // Netscape 格式 cookies.txt 路径（备选）
     cookiesDefaultNone: true, // v5.0.6 一次性迁移标记
     autoUpdate: true,
     retryEnabled: true, // 下载/解析失败自动重试
@@ -204,13 +205,29 @@ async function ensureEngine() {
   return enginePaths();
 }
 
-function commonArgs(withCookies = true) {
+// Cookies 来源可用性：浏览器名，或 cookies.txt 文件存在（选了文件但文件没了等于没选）。
+function hasCookies() {
+  if (!settings.cookiesBrowser) return false;
+  if (settings.cookiesBrowser === 'file') {
+    return !!(settings.cookiesFile && fs.existsSync(settings.cookiesFile));
+  }
+  return true;
+}
+const sourceCookiesFile = () => path.join(userData(), 'cookies-source.txt');
+function hasSourceCookies() {
+  try { return fs.statSync(sourceCookiesFile()).size > 0; } catch { return false; }
+}
+function commonArgs(withCookies = true, opts = {}) {
   const p = enginePaths();
   const args = [];
   if (fs.existsSync(p.deno)) args.push('--js-runtimes', `deno:${p.deno}`);
   if (settings.proxy && settings.proxy.trim()) args.push('--proxy', settings.proxy.trim());
-  if (withCookies && settings.cookiesBrowser) {
-    args.push('--cookies-from-browser', settings.cookiesBrowser);
+  if (withCookies && opts.useSourceCookies && hasSourceCookies()) {
+    // 右键「打开源网页并重试」抓的访客 cookies，优先用它（过机器人验证/刷新状态）
+    args.push('--cookies', sourceCookiesFile());
+  } else if (withCookies && hasCookies()) {
+    if (settings.cookiesBrowser === 'file') args.push('--cookies', settings.cookiesFile);
+    else args.push('--cookies-from-browser', settings.cookiesBrowser);
   }
   return args;
 }
@@ -273,7 +290,7 @@ const isCookieDbError = (e) => /Could not copy.*cookie|cookie database|Failed to
 const needsLoginError = (e) => /Sign in to confirm|age-restricted|age restricted|login required|Login required|Private video|private account|This video is private|members-only|Join this channel|requires authentication|Please log in/i.test(String(e || ''));
 let cookieHintLogged = false;
 function logCookieHint() {
-  if (cookieHintLogged) return;
+  if (cookieHintLogged || settings.cookiesBrowser === 'file') return;
   cookieHintLogged = true;
   const b = settings.cookiesBrowser || 'chrome';
   const name = b.charAt(0).toUpperCase() + b.slice(1);
@@ -285,10 +302,12 @@ function friendlyError(errText) {
   if (/LANGCHI_TIMEOUT/.test(e)) return '解析超时（网络不通或被限流），确认代理/TUN 开着，等自动重试';
   if (/LANGCHI_STALL/.test(e)) return '下载卡死（长时间没进度），已自动重试';
   if (isCookieDbError(e)) return '读不到 Chrome 登录状态（Chrome 开着锁 Cookie 库）；这个视频需要登录，请关掉 Chrome 再试';
-  if (/cookies/i.test(e)) return '读取浏览器 Cookies 失败，关掉浏览器再试，或设置里 Cookies 改「不用」';
+  if (/cookies/i.test(e)) return settings.cookiesBrowser === 'file'
+    ? 'Cookies 文件读不了或已过期，重新导出 cookies.txt 再选进来'
+    : '读取浏览器 Cookies 失败，关掉浏览器再试，或设置里 Cookies 改「文件」导入 cookies.txt';
   if (/Unsupported URL/.test(e)) return '这个链接不支持，换个视频链接试试';
-  if (/Private video|private account|This video is private/.test(e)) return '这是私密视频/账号，需要登录 Cookies 才能下（设置里选浏览器）';
-  if (/Sign in to confirm|age-restricted|age restricted|login required|Login required/.test(e)) return '平台要求登录验证，设置里选 Cookies 浏览器再试';
+  if (/Private video|private account|This video is private/.test(e)) return '这是私密视频/账号，需要登录 Cookies 才能下（设置里选文件或浏览器）';
+  if (/Sign in to confirm|age-restricted|age restricted|login required|Login required/.test(e)) return '平台要求登录验证，设置里 Cookies 选「文件」导入 cookies.txt，或选浏览器再试';
   if (/HTTP Error 403/.test(e)) return '平台拒绝了（403），更新内核或换 Cookies 再试';
   if (/HTTP Error 404|Video unavailable|not available/.test(e)) return '视频不存在或已被删除';
   if (/HTTP Error 429|rate.?limit|Too Many Requests/.test(e)) return '请求太频繁被限流了，等几分钟再试';
@@ -359,7 +378,7 @@ const isCancelled = (url) => !!(extractJobs.get(url) || {}).cancelled;
 // 先无 Cookies；错误像需要登录才带 Cookies；Cookie 库读不到自动降级无 Cookies。
 // 全部尝试共用 60 秒总预算：某次尝试超时就直接判失败（网络问题再试也一样挂），
 // 交给自动重试（默认 60 秒间隔）稍后再来，不再无限等。
-async function extractWithFallback(url, baseArgs, fast) {
+async function extractWithFallback(url, baseArgs, fast, opts = {}) {
   const deadline = Date.now() + EXTRACT_TIMEOUT_MS;
   const tried = new Set();
   let r = { parsed: null, err: '' };
@@ -370,15 +389,20 @@ async function extractWithFallback(url, baseArgs, fast) {
     if (isCancelled(url)) return { parsed: null, err: '', cancelled: true };
     const remain = deadline - Date.now();
     if (remain < 5000) return null;
-    const args = [...baseArgs, ...(useFast ? FAST_ARGS : []), ...commonArgs(withCookies), url];
+    const args = [...baseArgs, ...(useFast ? FAST_ARGS : []), ...commonArgs(withCookies, opts), url];
     return extractOne(url, args, remain);
   }
   const done = (x) => x && (x.parsed || x.timedOut || x.cancelled);
+  // 0) 源网页重试：先带刚抓的访客 cookies
+  if (opts.useSourceCookies && hasSourceCookies()) {
+    r = await run(true, fast) || r;
+    if (done(r)) return r;
+  }
   // 1) 先无 Cookies（快速 client）
   r = await run(false, fast) || r;
   if (done(r)) return r;
   // 2) 像需要登录才带 Cookies；读不到 Cookie 库就降级无 Cookies（默认 client 再试）
-  if (needsLoginError(r.err) && settings.cookiesBrowser) {
+  if (needsLoginError(r.err) && (hasCookies() || (opts.useSourceCookies && hasSourceCookies()))) {
     const rc = await run(true, fast);
     if (done(rc)) return rc;
     if (rc && isCookieDbError(rc.err)) {
@@ -397,7 +421,7 @@ async function extractWithFallback(url, baseArgs, fast) {
     if (done(rd)) return rd;
     if (rd) {
       r = rd;
-      if (needsLoginError(rd.err) && settings.cookiesBrowser) {
+      if (needsLoginError(rd.err) && (hasCookies() || (opts.useSourceCookies && hasSourceCookies()))) {
         const rc = await run(true, false);
         if (done(rc)) return rc;
         if (rc && isCookieDbError(rc.err)) {
@@ -433,7 +457,7 @@ async function prefetchInfo(url) {
     const base = ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
     // 不登记 extractJobs：预取是后台活，不能顶掉用户解析的进程句柄（取消会杀错）
     let r = await extractOne(url, [...base, ...commonArgs(false), url], EXTRACT_TIMEOUT_MS, false);
-    if (!r.parsed && !r.timedOut && needsLoginError(r.err) && settings.cookiesBrowser) {
+    if (!r.parsed && !r.timedOut && needsLoginError(r.err) && (hasCookies() || (opts.useSourceCookies && hasSourceCookies()))) {
       r = await extractOne(url, [...base, ...commonArgs(true), url], EXTRACT_TIMEOUT_MS, false);
       if (!r.parsed && isCookieDbError(r.err)) logCookieHint(); // 降级：预取放弃，下载时无 Cookies 正常解析
     }
@@ -494,7 +518,7 @@ function markAlreadyDownloaded(rows) {
   return rows;
 }
 
-async function extract(urls, limit, mode, force) {
+async function extract(urls, limit, mode, force, opts = {}) {
   await ensureEngine();
   urls = dedupeUrls(urls); // 同一批重复链接自动去重，只留一条
   const key = `${mode}|${limit}|${urls.join('\n')}`;
@@ -524,7 +548,7 @@ async function extract(urls, limit, mode, force) {
       const base = mode === 'home'
         ? ['-J', '--flat-playlist', '--no-warnings', '--ignore-errors', '--playlist-end', String(limit), ...NET_ARGS]
         : ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
-      const { parsed, err, cancelled, cookieBlocked } = await extractWithFallback(url, base, mode !== 'home');
+      const { parsed, err, cancelled, cookieBlocked } = await extractWithFallback(url, base, mode !== 'home', opts);
       done++;
       send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
       if (cancelled || isCancelled(url)) continue;
@@ -586,7 +610,7 @@ function download(links, mode, limit, _opts = {}) {
     try { p = await ensureEngine(); } catch (e) {
       return resolve({ ok: false, error: `引擎下载失败：${e.message}。请确认 v2rayN 开着（TUN 模式）能连 GitHub。` });
     }
-    fs.mkdirSync(settings.outputDir, { recursive: true });
+      fs.mkdirSync(settings.outputDir, { recursive: true });
     const batchFile = path.join(userData(), 'links_gui.txt');
     fs.writeFileSync(batchFile, links.join('\n'), 'utf8');
     const height = settings.maxHeight || '1080';
@@ -611,7 +635,7 @@ function download(links, mode, limit, _opts = {}) {
       '--download-archive', archiveFile(),
       '--no-mtime', '--progress', '--newline',
       // 先无 Cookies 下载；错误像需要登录才带 Cookies（见 close 里的降级/升级链）
-      ...commonArgs(_opts.withCookies === true),
+      ...commonArgs(_opts.withCookies === true || !!_opts.useSourceCookies, _opts),
     ];
     if (mode === 'home') args.push('--playlist-end', String(limit || 50));
     if (infoFile) args.push('--load-info-json', infoFile);
@@ -656,7 +680,7 @@ function download(links, mode, limit, _opts = {}) {
       if (dlWatchdog) { clearInterval(dlWatchdog); dlWatchdog = null; }
       // Cookies 链：无 Cookies 失败且像需要登录 -> 带 Cookies 重试一次；
       // 带 Cookies 读不到 Cookie 库 -> 降级无 Cookies，不判失败（公开视频直接能下）。
-      if (!stopped && !dlStalled && !dlSkipped && dlSawError && settings.cookiesBrowser) {
+      if (!stopped && !dlStalled && !dlSkipped && dlSawError && hasCookies()) {
         if (_opts.withCookies && isCookieDbError(dlLastError) && !_opts.cookieDowngraded) {
           logCookieHint();
           const r = await download(links, mode, limit,
@@ -866,15 +890,108 @@ ipcMain.handle('folder:pick', async () => {
   });
   return r.canceled ? null : r.filePaths[0];
 });
+ipcMain.handle('cookies:pick', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: '选择 cookies.txt（浏览器扩展导出的 Netscape 格式）',
+    properties: ['openFile'],
+    filters: [{ name: 'Cookies 文件', extensions: ['txt'] }, { name: '所有文件', extensions: ['*'] }],
+  });
+  if (r.canceled || !r.filePaths[0]) return null;
+  const file = r.filePaths[0];
+  let warning = '';
+  try {
+    const head = fs.readFileSync(file, 'utf8').slice(0, 4096);
+    const looksNetscape = /Netscape HTTP Cookie File/i.test(head) ||
+      head.split(/\r?\n/).some((l) => l && !l.startsWith('#') && l.split('\t').length >= 7);
+    if (!looksNetscape) {
+      warning = '这个文件看起来不是 Netscape 格式 cookies.txt（扩展导出的那种），可能下不了需登录视频。已先选上，不行就重新导出。';
+    }
+  } catch { warning = '这个文件读不了，换个 cookies.txt 试试。'; }
+  return { path: file, warning };
+});
+// 条目右键菜单（v5.0.8）：打开源网页并重试（内置窗口刷访客状态抓 cookies）/
+// 在浏览器打开/复制链接/打开保存文件夹/删除。模拟 CR「跳过去就能下」：
+// 页面加载完自动抓该 session 的 cookies 写 cookies.txt，然后自动重试该条。
+function toNetscape(cookies) {
+  const lines = ['# Netscape HTTP Cookie File', '# Generated by langchi-downloader source window', ''];
+  for (const c of cookies) {
+    const includeSub = c.domain.startsWith('.') ? 'TRUE' : 'FALSE';
+    const expiry = c.expirationDate ? Math.floor(c.expirationDate) : 0;
+    lines.push(`${c.httpOnly ? '#HttpOnly_' : ''}${c.domain}\t${includeSub}\t${c.path || '/'}\t` +
+      `${c.secure ? 'TRUE' : 'FALSE'}\t${expiry}\t${c.name}\t${c.value}`);
+  }
+  return lines.join('\n') + '\n';
+}
+async function captureSourceCookies() {
+  const ses = session.fromPartition('persist:langchi-source');
+  const all = await ses.cookies.get({});
+  const cookies = all.filter((c) =>
+    ['youtube.com', 'google.com', 'tiktok.com'].some(
+      (d) => c.domain === d || c.domain.endsWith('.' + d)));
+  if (cookies.length) {
+    fs.mkdirSync(userData(), { recursive: true });
+    fs.writeFileSync(sourceCookiesFile(), toNetscape(cookies), 'utf8');
+  }
+  return cookies.length;
+}
+let sourceWindow = null;
+function openSourceAndRetry(url) {
+  if (!/^https?:\/\//i.test(String(url || ''))) return;
+  if (sourceWindow && !sourceWindow.isDestroyed()) sourceWindow.close();
+  const ses = session.fromPartition('persist:langchi-source');
+  ses.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+    '(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36');
+  const w = new BrowserWindow({
+    width: 1020, height: 780,
+    title: '源网页（加载完自动关闭并重试；如有验证请先完成，再关窗口）',
+    icon: path.join(__dirname, 'assets', 'icon.png'),
+    webPreferences: {
+      partition: 'persist:langchi-source', nodeIntegration: false, contextIsolation: true,
+    },
+  });
+  sourceWindow = w;
+  w.webContents.setWindowOpenHandler(() => ({ action: 'allow' }));
+  let finished = false;
+  const finish = async () => {
+    if (finished) return;
+    finished = true;
+    const count = await captureSourceCookies().catch(() => 0);
+    log(`源网页已打开，抓到 ${count} 条 Cookies，自动重试该条`);
+    if (!w.isDestroyed()) w.close();
+    send('task:retry-source', { url, count });
+  };
+  // 页面加载完等 4 秒让访客 cookies 落盘，然后自动关窗重试；
+  // 用户手动关窗（比如先做完验证）也立刻抓取重试。
+  w.webContents.once('did-finish-load', () => setTimeout(finish, 4000));
+  w.on('closed', () => { sourceWindow = null; finish(); });
+  w.loadURL(url);
+}
+ipcMain.handle('task:menu', (_e, url) => {
+  const menu = Menu.buildFromTemplate([
+    { label: '打开源网页并重试', click: () => openSourceAndRetry(url) },
+    { label: '在浏览器打开', click: () => {
+        if (/^https?:\/\//i.test(String(url || ''))) shell.openExternal(url);
+      } },
+    { label: '复制链接', click: () => clipboard.writeText(String(url || '')) },
+    { label: '打开保存文件夹', click: () => {
+        fs.mkdirSync(settings.outputDir, { recursive: true });
+        shell.openPath(settings.outputDir);
+      } },
+    { type: 'separator' },
+    { label: '删除', click: () => send('task:delete', url) },
+  ]);
+  menu.popup({ window: win });
+  return { ok: true };
+});
 ipcMain.handle('folder:open', () => {
   fs.mkdirSync(settings.outputDir, { recursive: true });
   shell.openPath(settings.outputDir);
 });
-ipcMain.handle('extract', async (_e, { urls, limit, mode, force }) => {
-  try { return { ok: true, ...(await extract(urls, limit || 50, mode || 'link', !!force)) }; }
+ipcMain.handle('extract', async (_e, { urls, limit, mode, force, opts }) => {
+  try { return { ok: true, ...(await extract(urls, limit || 50, mode || 'link', !!force, opts || {})) }; }
   catch (e) { return { ok: false, error: `引擎下载失败：${e.message}。请确认 v2rayN 开着（TUN 模式）能连 GitHub。` }; }
 });
-ipcMain.handle('download:start', (_e, { links, mode, limit }) => download(links, mode, limit));
+ipcMain.handle('download:start', (_e, { links, mode, limit, opts }) => download(links, mode, limit, opts || {}));
 ipcMain.handle('download:stop', () => stopDownload());
 ipcMain.handle('extract:cancel', (_e, url) => {
   const job = extractJobs.get(url) || { cancelled: false };
