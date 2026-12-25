@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.4（Electron 版）
+# 浪驰下载器 v5.0.5（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.4.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.5.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + deno，约 150MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -44,3 +44,10 @@ v5 之后的新版本在软件内在线更新。
 
 ## v5.0.4
 - 失败自动重试间隔默认值改为 60 秒（一分钟）；老用户若还是旧默认 5 秒，升级后自动改成 60 秒，想改回在设置里调即可。
+
+## v5.0.5 解析卡死修复
+- 解析加硬超时：单条解析 60 秒没结果自动杀掉，按失败走自动重试（间隔默认 60 秒），不再无限等。
+- yt-dlp 网络参数收紧（socket 超时、重试次数封顶），防内部无限重试。
+- 下载 90 秒没进度判定卡死，杀掉自动重试（断点续传）；合并阶段阈值放宽不误杀。
+- 解析中条目显示已用秒数，超时/失败显示人话原因（网络不通/被限流/需要登录/Cookies 读取失败）。
+- 先无 Cookies 解析、失败才带 Cookies（Chrome 开着锁文件也不会卡住整批）。

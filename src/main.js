@@ -19,6 +19,10 @@ let lastDestination = null;
 let dlSawError = false;
 let dlSkipped = false;
 let dlLastError = '';
+let dlLastActivity = 0; // 最近一次 yt-dlp 输出时间（卡死看门狗）
+let dlMerging = false; // 合并/后处理阶段输出少，卡死阈值放宽
+let dlStalled = false;
+let dlWatchdog = null;
 let stopped = false;
 let pendingUpdate = null;
 let updateBusy = false;
@@ -252,6 +256,9 @@ function toRows(obj, sourceUrl) {
 
 function friendlyError(errText) {
   const e = String(errText || '');
+  if (/LANGCHI_TIMEOUT/.test(e)) return '解析超时（网络不通或被限流），确认代理/TUN 开着，等自动重试';
+  if (/LANGCHI_STALL/.test(e)) return '下载卡死（长时间没进度），已自动重试';
+  if (/cookies|Could not copy|Failed to decrypt|database is locked/i.test(e)) return '读取浏览器 Cookies 失败（Chrome 开着锁文件时常见），关掉 Chrome 再试，或设置里 Cookies 改「不用」';
   if (/Unsupported URL/.test(e)) return '这个链接不支持，换个视频链接试试';
   if (/Private video|private account|This video is private/.test(e)) return '这是私密视频/账号，需要登录 Cookies 才能下（设置里选浏览器）';
   if (/Sign in to confirm|age-restricted|age restricted|login required|Login required/.test(e)) return '平台要求登录验证，设置里选 Cookies 浏览器再试';
@@ -271,7 +278,8 @@ function killTree(proc) {
     spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true });
   } else { try { proc.kill('SIGKILL'); } catch { /* ignore */ } }
 }
-function runYtDlp(args, jobKey) {
+// 硬超时：到点杀进程树并按失败返回，绝不无限等（v5.0.5 修解析卡死 664 秒）。
+function runYtDlp(args, jobKey, timeoutMs) {
   return new Promise((resolve) => {
     const p = enginePaths();
     const proc = spawn(p.ytDlp, args, { windowsHide: true });
@@ -281,12 +289,24 @@ function runYtDlp(args, jobKey) {
       extractJobs.set(jobKey, job);
       if (job.cancelled) killTree(proc);
     }
-    let out = ''; let err = '';
+    let out = ''; let err = ''; let settled = false; let timedOut = false;
+    const timer = timeoutMs ? setTimeout(() => {
+      timedOut = true;
+      killTree(proc);
+      // taskkill 后 close 应触发；兜底再等 3 秒直接结算，防进程杀不掉又卡住
+      setTimeout(() => finish(-2), 3000);
+    }, timeoutMs) : null;
+    function finish(code) {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ code, out, err: timedOut ? `LANGCHI_TIMEOUT ${err}` : err, timedOut });
+    }
     proc.stdout.setEncoding('utf8'); proc.stderr.setEncoding('utf8');
     proc.stdout.on('data', (d) => { out += d; });
     proc.stderr.on('data', (d) => { err += d; });
-    proc.on('error', (e) => resolve({ code: -1, out, err: String(e.message) }));
-    proc.on('close', (code) => resolve({ code, out, err }));
+    proc.on('error', (e) => { err += String(e.message); finish(-1); });
+    proc.on('close', (code) => finish(code));
   });
 }
 
@@ -298,28 +318,35 @@ let enrichSeq = 0;
 // 元数据（标题/作者/时长/浏览量/封面/日期）完整；但该 client 只有低清格式，
 // 所以提取行不带分辨率/大小（徽章按设置清晰度显示），下载仍走完整解析。
 const FAST_ARGS = ['--extractor-args', 'youtube:player_client=android_vr', '--no-check-formats'];
+// 防 yt-dlp 内部无限重试：socket 15 秒断、整体/提取器各重试 2 次封顶。
+const NET_ARGS = ['--socket-timeout', '15', '--retries', '2', '--extractor-retries', '2'];
+const EXTRACT_TIMEOUT_MS = 60000; // 单条解析总预算 60 秒，超时杀进程走自动重试
 
-async function extractOne(url, args) {
-  const { out, err } = await runYtDlp(args, url);
-  try { return { parsed: JSON.parse(out), err }; }
-  catch { return { parsed: null, err }; }
+async function extractOne(url, args, timeoutMs, registerJob = true) {
+  const { out, err, timedOut } = await runYtDlp(args, registerJob ? url : null, timeoutMs);
+  try { return { parsed: JSON.parse(out), err, timedOut }; }
+  catch { return { parsed: null, err, timedOut }; }
 }
 const isCancelled = (url) => !!(extractJobs.get(url) || {}).cancelled;
 
 // 先快速+无 cookies；失败带 cookies；再失败回退默认 client+cookies（年龄/登录类）。
+// 全部尝试共用 60 秒总预算：某次尝试超时就直接判失败（网络问题再试也一样挂），
+// 交给自动重试（默认 60 秒间隔）稍后再来，不再无限等。
 async function extractWithFallback(url, baseArgs, fast) {
   const attempts = [];
-  if (fast) attempts.push([...baseArgs, ...FAST_ARGS, ...commonArgs(false), url]);
   attempts.push([...baseArgs, ...(fast ? FAST_ARGS : []), ...commonArgs(false), url]);
   if (settings.cookiesBrowser) {
     attempts.push([...baseArgs, ...(fast ? FAST_ARGS : []), ...commonArgs(true), url]);
     if (fast) attempts.push([...baseArgs, ...commonArgs(true), url]);
   }
+  const deadline = Date.now() + EXTRACT_TIMEOUT_MS;
   let r = { parsed: null, err: '' };
   for (const args of attempts) {
     if (isCancelled(url)) return { parsed: null, err: '', cancelled: true };
-    r = await extractOne(url, args);
-    if (r.parsed) return r;
+    const remain = deadline - Date.now();
+    if (remain < 5000) break;
+    r = await extractOne(url, args, remain);
+    if (r.parsed || r.timedOut) return r;
   }
   return r;
 }
@@ -343,10 +370,11 @@ async function prefetchInfo(url) {
     const f = infoFileFor(url);
     if (fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs < 25 * 60 * 1000) return;
     fs.mkdirSync(infoCacheDir(), { recursive: true });
-    const base = ['-J', '--no-playlist', '--no-warnings', '--ignore-errors'];
-    let r = await extractOne(url, [...base, ...commonArgs(false), url]);
-    if (!r.parsed && settings.cookiesBrowser) {
-      r = await extractOne(url, [...base, ...commonArgs(true), url]);
+    const base = ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
+    // 不登记 extractJobs：预取是后台活，不能顶掉用户解析的进程句柄（取消会杀错）
+    let r = await extractOne(url, [...base, ...commonArgs(false), url], EXTRACT_TIMEOUT_MS, false);
+    if (!r.parsed && !r.timedOut && settings.cookiesBrowser) {
+      r = await extractOne(url, [...base, ...commonArgs(true), url], EXTRACT_TIMEOUT_MS, false);
     }
     if (r.parsed) fs.writeFileSync(f, JSON.stringify(r.parsed), 'utf8');
   } catch { /* 预取失败不影响下载，下载时正常解析 */ }
@@ -379,8 +407,8 @@ async function extract(urls, limit, mode, force) {
         continue;
       }
       const base = mode === 'home'
-        ? ['-J', '--flat-playlist', '--no-warnings', '--ignore-errors', '--playlist-end', String(limit)]
-        : ['-J', '--no-playlist', '--no-warnings', '--ignore-errors'];
+        ? ['-J', '--flat-playlist', '--no-warnings', '--ignore-errors', '--playlist-end', String(limit), ...NET_ARGS]
+        : ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
       const { parsed, err, cancelled } = await extractWithFallback(url, base, mode !== 'home');
       done++;
       send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
@@ -413,7 +441,7 @@ async function enrichRows(rows) {
       if (seq !== enrichSeq) return;
       const row = queue.shift();
       const { parsed } = await extractWithFallback(row.url,
-        ['-J', '--no-playlist', '--no-warnings', '--ignore-errors'], true);
+        ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS], true);
       if (!parsed || seq !== enrichSeq) continue;
       const full = toRows(parsed, row.url)[0];
       if (!full) continue;
@@ -460,7 +488,8 @@ function download(links, mode, limit) {
       '--embed-thumbnail',
       '--concurrent-fragments', String(settings.fragments || 8),
       '--continue', // 断点续传：失败重试复用 .part 进度文件，不从头下
-      '--retries', '10', '--fragment-retries', '10', '--ignore-errors',
+      '--socket-timeout', '30', '--retries', '3', '--fragment-retries', '5',
+      '--extractor-retries', '2', '--ignore-errors',
       '--download-archive', archiveFile(),
       '--no-mtime', '--progress', '--newline',
       // 有 info json 时先无 cookies（免解密等待），失败自动带 cookies 重试
@@ -473,7 +502,20 @@ function download(links, mode, limit) {
     status('下载中...');
     stopped = false;
     dlSawError = false; dlSkipped = false; dlLastError = '';
+    dlStalled = false; dlMerging = false; dlLastActivity = Date.now();
     downloadProc = spawn(p.ytDlp, args, { windowsHide: true });
+    // 卡死看门狗：90 秒没有任何输出（速度为 0/连接挂住）判定卡死，杀掉走自动重试；
+    // 合并阶段本来就安静，阈值放宽到 300 秒，免得误杀大文件合并。
+    if (dlWatchdog) clearInterval(dlWatchdog);
+    dlWatchdog = setInterval(() => {
+      if (!downloadProc || stopped) return;
+      const limit = dlMerging ? 300000 : 90000;
+      if (Date.now() - dlLastActivity > limit) {
+        dlStalled = true; dlSawError = true; dlLastError = 'LANGCHI_STALL';
+        log('下载长时间无进度，判定卡死，杀掉进程等自动重试...');
+        killTree(downloadProc);
+      }
+    }, 5000);
     let buf = '';
     const onData = (d) => {
       buf += d;
@@ -487,12 +529,14 @@ function download(links, mode, limit) {
     downloadProc.stderr.on('data', onData);
     downloadProc.on('error', (e) => {
       downloadProc = null;
+      if (dlWatchdog) { clearInterval(dlWatchdog); dlWatchdog = null; }
       send('download:done', { stopped: false, error: e.message });
       resolve({ ok: false, error: e.message });
     });
     downloadProc.on('close', async (code) => {
       downloadProc = null;
-      if (!stopped && code !== 0 && infoFile && !download._retried) {
+      if (dlWatchdog) { clearInterval(dlWatchdog); dlWatchdog = null; }
+      if (!stopped && !dlStalled && code !== 0 && infoFile && !download._retried) {
         // info json 过期/失效：删缓存，正常解析重试一次
         download._retried = true;
         try { fs.rmSync(infoFile, { force: true }); } catch { /* ignore */ }
@@ -532,6 +576,8 @@ function download(links, mode, limit) {
 }
 
 function handleDlLine(line) {
+  dlLastActivity = Date.now();
+  if (/Merging formats|Embedding thumbnail|Post-process/.test(line)) dlMerging = true;
   if (/Extracting URL|Downloading (webpage|player|m3u8|api)/.test(line)) {
     send('download:stage', '解析中'); return;
   }
@@ -565,7 +611,7 @@ function stopDownload() {
 async function updateEngine() {
   await ensureEngine();
   log('==== 更新内核 ====');
-  const { out, err } = await runYtDlp(['-U']);
+  const { out, err } = await runYtDlp(['-U'], null, 180000);
   (out + err).split(/\r?\n/).filter((l) => l.trim()).forEach(log);
   status('就绪');
   return { ok: true };

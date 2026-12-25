@@ -195,11 +195,17 @@ function renderTasks() {
         ? `${esc(t.author)} · ${fmtDuration(t.duration)} · ${fmtSize(size)} · ${fmt}${res ? ' · ' + res : ''} · ${esc(t.platform)}`
         : `${esc(t.author)} · ${fmtDuration(t.duration)} · 浏览 ${fmtViews(t.views)} · ${esc(t.uploadDate || '-')} · ${esc(t.platform)}`;
       const counting = t.state === 'failed' && t.retryCountdown > 0;
+      const parseSecs = t.state === 'parsing' && t.parseStartedAt
+        ? Math.round((Date.now() - t.parseStartedAt) / 1000) : 0;
       const stText = t.state === 'downloading'
         ? `${t.stage || '解析中'}${t.pct ? ' ' + t.pct + '%' : ''}${t.speed ? ' · ' + t.speed : ''}${t.eta ? ' · 剩余 ' + t.eta : ''}`
-        : counting
-          ? `失败，${t.retryCountdown} 秒后第 ${(t.retryCount || 0) + 1} 次重试`
-          : STATE_TEXT[t.state];
+        : t.state === 'parsing'
+          ? `解析中 · 已用 ${parseSecs} 秒（60 秒超时自动重试）`
+          : counting
+            ? `${t.failReason || '失败'} · ${t.retryCountdown} 秒后第 ${(t.retryCount || 0) + 1} 次重试`
+            : t.state === 'failed' && t.failReason
+              ? `失败：${t.failReason}`
+              : STATE_TEXT[t.state];
       const del = `<button class="icon-btn" data-act="delete" data-url="${esc(t.url)}" title="删除">🗑</button>`;
       const act = t.state === 'parsing'
         ? `<button class="icon-btn" data-act="cancel-parse" data-url="${esc(t.url)}" title="取消解析">✕ 取消</button>`
@@ -314,6 +320,7 @@ async function runQueue() {
     else if (pauseRequested) next.state = 'paused'; // 手动暂停不重试
     else if (!r.ok) {
       next.state = 'failed';
+      next.failReason = r.error || '';
       if (r.error) writeLog('下载失败：' + r.error);
       scheduleRetry(next, 'download');
     } else if (next.state === 'downloading') {
@@ -343,7 +350,7 @@ async function doExtract(urlsArg, opts) {
   if (!urls.length) { alert('先把视频链接贴进上面的框里，一行一条。'); return; }
   await save(collectSettings());
   upsertTasks(urls.map((u) => ({ url: u, title: u, author: '-', platform: '',
-    duration: null, views: null, uploadDate: '', thumb: '' })), 'parsing');
+    duration: null, views: null, uploadDate: '', thumb: '', parseStartedAt: Date.now() })), 'parsing');
   $('btnExtract').disabled = true;
   $('btnExtract').textContent = '提取中...';
   setStatus(`正在解析 ${urls.length} 条链接...`);
@@ -351,8 +358,10 @@ async function doExtract(urlsArg, opts) {
   const limit = mode === 'home' ? (Number($('numLimit').value) || 50) : 50;
   const t0 = Date.now();
   const tick = setInterval(() => {
-    setStatus(`正在解析 ${urls.length} 条链接... 已用 ${Math.round((Date.now() - t0) / 1000)} 秒`);
-  }, 500);
+    const left = tasks.filter((x) => x.state === 'parsing').length;
+    setStatus(`正在解析：还剩 ${left}/${urls.length} 条 · 已用 ${Math.round((Date.now() - t0) / 1000)} 秒（单条 60 秒超时自动重试）`);
+    if (left) renderTasks(); // 刷新每条的已用秒数
+  }, 1000);
   const r = await window.api.extract(urls, limit, mode, !!(opts && opts.force));
   clearInterval(tick);
   $('btnExtract').disabled = false;
@@ -585,6 +594,7 @@ async function init() {
     const t = tasks.find((x) => x.state === 'parsing' && x.url === sourceUrl);
     if (t) {
       // 解析失败同样自动重试（间隔/次数同设置）；关了重试或次数用完就留在失败状态
+      t.failReason = error || '';
       if (error) writeLog('解析失败：' + error);
       if (!scheduleRetry(t, 'parse')) t.state = 'failed';
     }
@@ -631,7 +641,7 @@ async function init() {
   });
   window.api.on('update:progress', ({ phase }) => setStatus(phase));
   window.api.on('extract:progress', ({ done, total, elapsed }) => {
-    if (done < total) setStatus(`正在解析 ${done + 1}/${total} 条... 已用 ${elapsed} 秒`);
+    if (done < total) setStatus(`正在解析：还剩 ${total - done}/${total} 条 · 已用 ${elapsed} 秒（单条 60 秒超时自动重试）`);
   });
   window.api.on('extract:enrich', (row) => {
     const t = tasks.find((x) => x.url === row.url);
