@@ -227,7 +227,7 @@ $updateTimer.Add_Tick({
 
 # ---------- Window ----------
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "TK + YouTube 视频下载器 v$LocalVersion"
+$form.Text = "浪驰下载器 v$LocalVersion"
 $form.Size = New-Object System.Drawing.Size(780, 680)
 $form.StartPosition = "CenterScreen"
 $form.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 10)
