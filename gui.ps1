@@ -82,7 +82,7 @@ function Save-Config($cfg) {
 }
 
 function Extract-Urls($Text) {
-    $found = [regex]::Matches($Text, "https?://[^\s\"'<>\u3002\uFF0C\uFF1B\u3001\uFF09\u3011]+") | ForEach-Object { $_.Value.TrimEnd('.', ',', ')', ']', '}', ';') }
+    $found = [regex]::Matches($Text, 'https?://[^\s\x22\x27<>\u3002\uFF0C\uFF1B\u3001\uFF09\u3011]+') | ForEach-Object { $_.Value.TrimEnd('.', ',', ')', ']', '}', ';') }
     return @($found | Select-Object -Unique)
 }
 
@@ -494,23 +494,23 @@ $btnStart.Add_Click({
     $fmt = $cmbFormat.SelectedItem
     $outTemplate = Join-Path $txtOut.Text "%(uploader)s - %(title).80B [%(id)s].%(ext)s"
     $argList = @(
-        "--ffmpeg-location", "`"$Bin`"",
-        "-f", "`"bv*[height<=$height][ext=mp4]+ba[ext=m4a]/b[height<=$height][ext=mp4]/bv*[height<=$height]+ba/b`"",
+        "--ffmpeg-location", ('"' + $Bin + '"'),
+        "-f", ('"' + "bv*[height<=$height][ext=mp4]+ba[ext=m4a]/b[height<=$height][ext=mp4]/bv*[height<=$height]+ba/b" + '"'),
         "--merge-output-format", $fmt,
-        "-o", "`"$outTemplate`"",
+        "-o", ('"' + $outTemplate + '"'),
         "--embed-thumbnail",
         "--concurrent-fragments", $numFrag.Value,
         "--retries", "10",
         "--fragment-retries", "10",
         "--ignore-errors",
-        "--download-archive", "`"$(Join-Path $Root 'archive.txt')`"",
+        "--download-archive", ('"' + (Join-Path $Root 'archive.txt') + '"'),
         "--no-mtime",
         "--progress", "--newline"
     )
-    if (Test-Path $Deno) { $argList += @("--js-runtimes", "`"deno:$Deno`"") }
+    if (Test-Path $Deno) { $argList += @("--js-runtimes", ('"' + "deno:$Deno" + '"')) }
     if ($txtProxy.Text.Trim()) { $argList += @("--proxy", $txtProxy.Text.Trim()) }
     if ($cookies) { $argList += @("--cookies-from-browser", $cookies) }
-    $argList += @("-a", "`"$batchFile`"")
+    $argList += @("-a", ('"' + $batchFile + '"'))
 
     $txtLog.AppendText("==== 开始下载 $($links.Count) 条 ====`r`n")
     $btnStart.Enabled = $false

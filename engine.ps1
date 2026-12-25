@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Continue"
+﻿$ErrorActionPreference = "Continue"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
 $Bin = Join-Path $Root "bin"
@@ -45,7 +45,7 @@ $Cookies = $cfg["cookies_browser"]
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
 
 $rawLinks = Get-Content (Join-Path $Root "links.txt") -Raw
-$links = @([regex]::Matches($rawLinks, "https?://[^\s\"'<>\u3002\uFF0C\uFF1B\u3001\uFF09\u3011]+") | ForEach-Object { $_.Value.TrimEnd('.', ',', ')', ']', '}', ';') } | Select-Object -Unique)
+$links = @([regex]::Matches($rawLinks, 'https?://[^\s\x22\x27<>\u3002\uFF0C\uFF1B\u3001\uFF09\u3011]+') | ForEach-Object { $_.Value.TrimEnd('.', ',', ')', ']', '}', ';') } | Select-Object -Unique)
 if ($links.Count -eq 0) {
     Write-Host "links.txt is empty. Paste video URLs into links.txt, one per line, then run again."
     pause
