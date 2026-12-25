@@ -72,6 +72,18 @@ function ConvertTo-Rows($Obj, $SourceUrl) {
         if (-not $author) { $author = "-" }
         $title = $it.title
         if (-not $title) { $title = "(无标题)" }
+        $views = $null
+        if ($null -ne $it.view_count) { $views = [long]$it.view_count }
+        $upDate = ""
+        if ($it.upload_date -and "$($it.upload_date)" -match "^\d{8}$") {
+            $d = "$($it.upload_date)"
+            $upDate = $d.Substring(0,4) + "-" + $d.Substring(4,2) + "-" + $d.Substring(6,2)
+        } elseif ($it.timestamp) {
+            $upDate = [DateTimeOffset]::FromUnixTimeSeconds([long]$it.timestamp).LocalDateTime.ToString("yyyy-MM-dd")
+        } elseif ($it.release_date -and "$($it.release_date)" -match "^\d{8}$") {
+            $d = "$($it.release_date)"
+            $upDate = $d.Substring(0,4) + "-" + $d.Substring(4,2) + "-" + $d.Substring(6,2)
+        }
         $rows += @{
             Title = "$title"
             Author = "$author"
@@ -80,6 +92,8 @@ function ConvertTo-Rows($Obj, $SourceUrl) {
             Url = "$url"
             Thumb = "$thumb"
             Id = "$($it.id)"
+            Views = $views
+            UploadDate = $upDate
         }
     }
     return $rows
@@ -103,6 +117,27 @@ function ConvertFrom-Vtt($Text) {
         $lines += $line
     }
     return ($lines -join "`r`n")
+}
+
+function Format-Views($Views) {
+    if ($null -eq $Views) { return "-" }
+    $v = [long]$Views
+    if ($v -ge 100000000) { return ("{0:0.0}亿" -f ($v / 100000000)) }
+    if ($v -ge 10000) { return ("{0:0.0}万" -f ($v / 10000)) }
+    return "$v"
+}
+
+# Filter one row by minimum views and recency. Days=0 means all time.
+# Rows missing views/date pass the corresponding filter (unknown != fail).
+function Test-RowFilter($Row, $MinViews, $Days, $Now) {
+    if ($MinViews -gt 0 -and $null -ne $Row.Views -and $Row.Views -lt $MinViews) { return $false }
+    if ($Days -gt 0 -and $Row.UploadDate) {
+        try {
+            $d = [datetime]::ParseExact($Row.UploadDate, "yyyy-MM-dd", $null)
+            if ($d -lt $Now.AddDays(-$Days)) { return $false }
+        } catch { }
+    }
+    return $true
 }
 
 function Get-FriendlyError($ErrText) {
@@ -300,11 +335,13 @@ function New-ResultList($X, $Y, $W, $H) {
     $lv.GridLines = $false
     $lv.Font = $FontMain
     $lv.BorderStyle = "FixedSingle"
-    $lv.Columns.Add("标题", 360) | Out-Null
-    $lv.Columns.Add("作者", 150) | Out-Null
-    $lv.Columns.Add("时长", 70) | Out-Null
-    $lv.Columns.Add("平台", 90) | Out-Null
-    $lv.Columns.Add("状态 / 进度", 190) | Out-Null
+    $lv.Columns.Add("标题", 290) | Out-Null
+    $lv.Columns.Add("作者", 120) | Out-Null
+    $lv.Columns.Add("时长", 64) | Out-Null
+    $lv.Columns.Add("浏览量", 84) | Out-Null
+    $lv.Columns.Add("发布时间", 96) | Out-Null
+    $lv.Columns.Add("平台", 76) | Out-Null
+    $lv.Columns.Add("状态 / 进度", 150) | Out-Null
     $imgs = New-Object System.Windows.Forms.ImageList
     $imgs.ImageSize = New-Object System.Drawing.Size(80, 45)
     $imgs.ColorDepth = [System.Windows.Forms.ColorDepth]::Depth32Bit
@@ -344,7 +381,7 @@ $btnCheckUpdate.Anchor = "Top,Right"
 $header.Controls.Add($btnCheckUpdate)
 
 # Card: links + extract
-$cardLinks = New-Card 16 80 872 150
+$cardLinks = New-Card 16 80 872 188
 $cardLinks.Anchor = "Top,Left,Right"
 $form.Controls.Add($cardLinks)
 $lblLinksTitle = New-Label "视频链接（一行一条，分享整段文字直接粘）" 16 12 $FontCardTitle $C.Text
@@ -362,7 +399,7 @@ $lblLimit = New-Label "提取条数" 620 116 $FontMain $C.Text
 $lblLimit.Visible = $false
 $cardLinks.Controls.Add($lblLimit)
 $numLimit = New-Object System.Windows.Forms.NumericUpDown
-$numLimit.Minimum = 1; $numLimit.Maximum = 200; $numLimit.Value = 30
+$numLimit.Minimum = 1; $numLimit.Maximum = 200; $numLimit.Value = 50
 $numLimit.Location = New-Object System.Drawing.Point(692, 110)
 $numLimit.Size = New-Object System.Drawing.Size(64, 28)
 $numLimit.Font = $FontMain
@@ -380,19 +417,46 @@ function Set-Mode($Mode) {
         $lblLinksTitle.Text = "主页 / 播放列表链接（贴一个主页或播放列表链接）"
         $lblExtractHint.Text = "点「提取」列出条目，勾选后批量下载"
         $lblLimit.Visible = $true; $numLimit.Visible = $true; $lblLimitUnit.Visible = $true
+        if (Get-Variable -Name lblMinViews -Scope Script -ErrorAction SilentlyContinue) {
+            $lblMinViews.Visible = $true; $txtMinViews.Visible = $true; $lblMinViewsHint.Visible = $true
+            $lblTimeRange.Visible = $true; $cmbTimeRange.Visible = $true; $lblFilterCount.Visible = $true
+        }
     } else {
         $btnModeLink.BackColor = $C.Accent; $btnModeLink.ForeColor = [System.Drawing.Color]::White
         $btnModeHome.BackColor = [System.Drawing.Color]::White; $btnModeHome.ForeColor = $C.Text
         $lblLinksTitle.Text = "视频链接（一行一条，分享整段文字直接粘）"
         $lblExtractHint.Text = "先点「提取」看标题/封面，确认没贴错再下；赶时间也可以直接下载"
         $lblLimit.Visible = $false; $numLimit.Visible = $false; $lblLimitUnit.Visible = $false
+        if (Get-Variable -Name lblMinViews -Scope Script -ErrorAction SilentlyContinue) {
+            $lblMinViews.Visible = $false; $txtMinViews.Visible = $false; $lblMinViewsHint.Visible = $false
+            $lblTimeRange.Visible = $false; $cmbTimeRange.Visible = $false; $lblFilterCount.Visible = $false
+        }
     }
 }
+$lblMinViews = New-Label "最低浏览量" 16 154 $FontMain $C.Text
+$lblMinViews.Visible = $false
+$cardLinks.Controls.Add($lblMinViews)
+$txtMinViews = New-TextBox 106 150 110 28 $false
+$txtMinViews.Visible = $false
+$cardLinks.Controls.Add($txtMinViews)
+$lblMinViewsHint = New-Label "（如 100000，留空不限）" 222 154 $FontSmall $C.Muted
+$lblMinViewsHint.Visible = $false
+$cardLinks.Controls.Add($lblMinViewsHint)
+$lblTimeRange = New-Label "时间范围" 430 154 $FontMain $C.Text
+$lblTimeRange.Visible = $false
+$cardLinks.Controls.Add($lblTimeRange)
+$cmbTimeRange = New-Combo @("全部时间", "最近7天", "最近30天", "最近90天", "最近180天", "最近一年") 502 150 120
+$cmbTimeRange.SelectedIndex = 0
+$cmbTimeRange.Visible = $false
+$cardLinks.Controls.Add($cmbTimeRange)
+$lblFilterCount = New-Label "" 640 154 $FontSmall $C.Muted
+$lblFilterCount.Visible = $false
+$cardLinks.Controls.Add($lblFilterCount)
 $btnModeLink.Add_Click({ Set-Mode "link" })
 $btnModeHome.Add_Click({ Set-Mode "home" })
 
 # Card: extracted results
-$cardList = New-Card 16 242 872 238
+$cardList = New-Card 16 280 872 200
 $cardList.Anchor = "Top,Left,Right"
 $form.Controls.Add($cardList)
 $cardList.Controls.Add((New-Label "提取结果（勾选要下载的）" 16 10 $FontCardTitle $C.Text))
@@ -405,7 +469,7 @@ $cardList.Controls.Add($btnSelNone)
 $btnDownloadSel = New-Button "下载选中" 768 6 88 30 "green"
 $btnDownloadSel.Anchor = "Top,Right"
 $cardList.Controls.Add($btnDownloadSel)
-$lvResults = New-ResultList 16 44 840 178
+$lvResults = New-ResultList 16 44 840 140
 $lvResults.Anchor = "Top,Left,Right"
 $cardList.Controls.Add($lvResults)
 
@@ -515,6 +579,44 @@ $script:extractJob = $null
 $script:thumbJob = $null
 $script:rows = @()
 
+$script:checkedUrls = @{}
+function Show-Rows {
+    foreach ($it in $lvResults.Items) { $script:checkedUrls[$it.Tag.Url] = $it.Checked }
+    $minViews = 0
+    $mvText = $txtMinViews.Text.Trim() -replace "[,，\s]", ""
+    if ($mvText -match "^\d+$") { $minViews = [long]$mvText }
+    $days = switch ($cmbTimeRange.SelectedItem) {
+        "最近7天" { 7 } "最近30天" { 30 } "最近90天" { 90 } "最近180天" { 180 } "最近一年" { 365 } default { 0 }
+    }
+    $now = Get-Date
+    $shown = @($script:rows | Where-Object { Test-RowFilter $_ $minViews $days $now })
+    $lvResults.Items.Clear()
+    $lvResults.SmallImageList.Images.Clear()
+    $script:shownRows = $shown
+    foreach ($row in $shown) {
+        $item = New-Object System.Windows.Forms.ListViewItem($row.Title)
+        $item.SubItems.Add($row.Author) | Out-Null
+        $item.SubItems.Add($row.Duration) | Out-Null
+        $item.SubItems.Add((Format-Views $row.Views)) | Out-Null
+        $item.SubItems.Add($(if ($row.UploadDate) { $row.UploadDate } else { "-" })) | Out-Null
+        $item.SubItems.Add($row.Platform) | Out-Null
+        $item.SubItems.Add("待下载") | Out-Null
+        $item.Checked = ($script:checkedUrls[$row.Url] -ne $false)
+        $item.Tag = $row
+        $lvResults.Items.Add($item) | Out-Null
+    }
+    if ($script:mode -eq "home") {
+        $lblFilterCount.Text = "符合 $($shown.Count) / 共 $($script:rows.Count) 条"
+    }
+    $thumbKey = ($shown | ForEach-Object { $_.Url }) -join "|"
+    if ($shown.Count -gt 0 -and $thumbKey -ne $script:lastThumbKey) {
+        $script:lastThumbKey = $thumbKey
+        Start-ThumbDownload $shown
+    }
+}
+$txtMinViews.Add_TextChanged({ if ($script:rows.Count -gt 0) { Show-Rows } })
+$cmbTimeRange.Add_SelectedIndexChanged({ if ($script:rows.Count -gt 0) { Show-Rows } })
+
 $extractTimer = New-Object System.Windows.Forms.Timer
 $extractTimer.Interval = 400
 $extractTimer.Add_Tick({
@@ -547,23 +649,13 @@ $extractTimer.Add_Tick({
         }
     }
     $script:rows = $allRows
-    $lvResults.Items.Clear()
-    $lvResults.SmallImageList.Images.Clear()
-    foreach ($row in $allRows) {
-        $item = New-Object System.Windows.Forms.ListViewItem($row.Title)
-        $item.SubItems.Add($row.Author) | Out-Null
-        $item.SubItems.Add($row.Duration) | Out-Null
-        $item.SubItems.Add($row.Platform) | Out-Null
-        $item.SubItems.Add("待下载") | Out-Null
-        $item.Checked = $true
-        $item.Tag = $row
-        $lvResults.Items.Add($item) | Out-Null
-    }
+    $script:checkedUrls = @{}
+    foreach ($row in $allRows) { $script:checkedUrls[$row.Url] = $true }
+    Show-Rows
     foreach ($e in $errors) { Write-Log "提取失败：$e" }
     if ($allRows.Count -gt 0) {
         $lblStatus.Text = "提取到 $($allRows.Count) 条，勾选后点「下载选中」"
         Write-Log "==== 提取完成：$($allRows.Count) 条 ===="
-        Start-ThumbDownload $allRows
     } else {
         $lblStatus.Text = "没提取到内容，看下面日志"
         if ($errors.Count -gt 0) {
@@ -673,7 +765,7 @@ $script:queue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
 $script:currentItem = $null
 
 function Set-ItemStatus($Item, $Text) {
-    if ($Item -and $Item.SubItems.Count -gt 4) { $Item.SubItems[4].Text = $Text }
+    if ($Item -and $Item.SubItems.Count -gt 6) { $Item.SubItems[6].Text = $Text }
 }
 
 $dlTimer = New-Object System.Windows.Forms.Timer
@@ -720,7 +812,7 @@ $dlTimer.Add_Tick({
         } else {
             if ($script:currentItem) { Set-ItemStatus $script:currentItem "完成" }
             foreach ($it in $lvResults.Items) {
-                if ($it.Checked -and $it.SubItems[4].Text -eq "下载中...") { Set-ItemStatus $it "完成" }
+                if ($it.Checked -and $it.SubItems[6].Text -eq "下载中...") { Set-ItemStatus $it "完成" }
             }
             $lblStatus.Text = "完成。文件在 $($txtOut.Text)"
             Write-Log "==== 完成 ===="
