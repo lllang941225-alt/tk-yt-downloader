@@ -1,7 +1,5 @@
-﻿Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
-
+﻿# 浪驰下载器 - GUI (WinForms)
+# Pages: 链接下载 / 主页批量 / 文案提取 / 格式转换 / 设置
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Bin = Join-Path $Root "bin"
 $YtDlp = Join-Path $Bin "yt-dlp.exe"
@@ -9,6 +7,7 @@ $Ffmpeg = Join-Path $Bin "ffmpeg.exe"
 $Deno = Join-Path $Bin "deno.exe"
 $ConfigPath = Join-Path $Root "config.txt"
 $VersionPath = Join-Path $Root "version.txt"
+$HistoryPath = Join-Path $Root "history.txt"
 $LocalVersion = "0.0.0"
 if (Test-Path $VersionPath) {
     $v = (Get-Content $VersionPath -Raw).Trim().TrimStart("v", "V")
@@ -16,6 +15,112 @@ if (Test-Path $VersionPath) {
 }
 $UpdateRepo = "lllang941225-alt/tk-yt-downloader"
 
+# ---------- Pure helpers (unit-testable, no UI) ----------
+function Extract-Urls($Text) {
+    if (-not $Text) { return @() }
+    $found = [regex]::Matches($Text, 'https?://[^\s\x22\x27<>\u3002\uFF0C\uFF1B\u3001\uFF09\u3011]+') | ForEach-Object { $_.Value.TrimEnd('.', ',', ')', ']', '}', ';') }
+    return @($found | Select-Object -Unique)
+}
+
+function Format-Duration($Seconds) {
+    if ($null -eq $Seconds -or "$Seconds" -eq "") { return "-" }
+    $s = [int][double]$Seconds
+    if ($s -le 0) { return "-" }
+    $h = [int][math]::Floor($s / 3600)
+    $m = [int][math]::Floor(($s % 3600) / 60)
+    $sec = $s % 60
+    if ($h -gt 0) { return ('{0}:{1:d2}:{2:d2}' -f $h, $m, $sec) }
+    return ('{0}:{1:d2}' -f $m, $sec)
+}
+
+function Get-PlatformName($Extractor, $Url) {
+    $e = "$Extractor".ToLower()
+    if ($e -match "tiktok") { return "TikTok" }
+    if ($e -match "youtube") { return "YouTube" }
+    if ($e -match "instagram") { return "Instagram" }
+    if ($e -match "twitter") { return "X" }
+    if ($e -match "bilibili") { return "Bilibili" }
+    if ($e -match "douyin") { return "抖音" }
+    if ($e -match "facebook") { return "Facebook" }
+    if ($Url -match "tiktok\.com") { return "TikTok" }
+    if ($Url -match "youtube\.com|youtu\.be") { return "YouTube" }
+    if ($Url -match "instagram\.com") { return "Instagram" }
+    if ($Url -match "douyin\.com") { return "抖音" }
+    if ($Extractor) { return "$Extractor" }
+    return "其他"
+}
+
+# Turn one parsed yt-dlp -J object into display rows.
+# Playlist/channel objects have .entries; single video is itself.
+function ConvertTo-Rows($Obj, $SourceUrl) {
+    $rows = @()
+    if ($null -eq $Obj) { return $rows }
+    $items = @()
+    if ($Obj.entries) { $items = @($Obj.entries | Where-Object { $_ }) }
+    else { $items = @($Obj) }
+    foreach ($it in $items) {
+        $url = $it.webpage_url
+        if (-not $url) { $url = $it.url }
+        if (-not $url) { $url = $SourceUrl }
+        $thumb = $it.thumbnail
+        if (-not $thumb -and $it.thumbnails -and $it.thumbnails.Count -gt 0) {
+            $thumb = $it.thumbnails[$it.thumbnails.Count - 1].url
+        }
+        $author = $it.uploader
+        if (-not $author) { $author = $it.channel }
+        if (-not $author) { $author = $it.uploader_id }
+        if (-not $author) { $author = "-" }
+        $title = $it.title
+        if (-not $title) { $title = "(无标题)" }
+        $rows += @{
+            Title = "$title"
+            Author = "$author"
+            Duration = Format-Duration $it.duration
+            Platform = Get-PlatformName $it.extractor $url
+            Url = "$url"
+            Thumb = "$thumb"
+            Id = "$($it.id)"
+        }
+    }
+    return $rows
+}
+
+# Strip WebVTT markup/timestamps into plain subtitle text.
+function ConvertFrom-Vtt($Text) {
+    if (-not $Text) { return "" }
+    $lines = @()
+    foreach ($raw in ($Text -split "`r?`n")) {
+        $line = $raw.Trim()
+        if (-not $line) { continue }
+        if ($line -match "^WEBVTT") { continue }
+        if ($line -match "^Kind:|^Language:|^NOTE") { continue }
+        if ($line -match "-->") { continue }
+        if ($line -match "^\d+$") { continue }
+        $line = [regex]::Replace($line, "<[^>]+>", "")
+        $line = $line.Trim()
+        if (-not $line) { continue }
+        if ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq $line) { continue }
+        $lines += $line
+    }
+    return ($lines -join "`r`n")
+}
+
+function Get-FriendlyError($ErrText) {
+    $e = "$ErrText"
+    if ($e -match "Unsupported URL") { return "这个链接不支持，换个视频链接试试" }
+    if ($e -match "Private video|private account|This video is private") { return "这是私密视频/账号，需要登录 Cookies 才能下（设置页选浏览器）" }
+    if ($e -match "Sign in to confirm|age-restricted|age restricted|login required|Login required") { return "平台要求登录验证，设置页选 Cookies 浏览器再试" }
+    if ($e -match "HTTP Error 403") { return "平台拒绝了（403），更新内核或换 Cookies 再试" }
+    if ($e -match "HTTP Error 404|Video unavailable|not available") { return "视频不存在或已被删除" }
+    if ($e -match "HTTP Error 429|rate.?limit|Too Many Requests") { return "请求太频繁被限流了，等几分钟再试" }
+    if ($e -match "Unable to extract|Failed to extract") { return "解析失败，点「更新内核」升级 yt-dlp 后再试" }
+    if ($e -match "timed out|Timeout|Connection|network|getaddrinfo|Name or service") { return "网络连不上，确认代理/TUN 开着" }
+    $first = ($e -split "`r?`n" | Where-Object { $_ -match "ERROR" } | Select-Object -First 1)
+    if ($first) { return $first.Trim() }
+    return "解析失败，检查链接和网络后重试"
+}
+
+# ---------- Config / engine ----------
 function Download-File($Url, $Out) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest -Uri $Url -OutFile $Out -UseBasicParsing
@@ -81,15 +186,611 @@ function Save-Config($cfg) {
     Set-Content -Path $ConfigPath -Value $lines -Encoding UTF8
 }
 
-function Extract-Urls($Text) {
-    $found = [regex]::Matches($Text, 'https?://[^\s\x22\x27<>\u3002\uFF0C\uFF1B\u3001\uFF09\u3011]+') | ForEach-Object { $_.Value.TrimEnd('.', ',', ')', ']', '}', ';') }
-    return @($found | Select-Object -Unique)
+if ($env:LANGCHI_TEST -eq "1") { return }
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+[System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
+
+# ---------- Theme ----------
+$C = @{
+    NavBg = [System.Drawing.Color]::FromArgb(22, 35, 63)
+    NavHover = [System.Drawing.Color]::FromArgb(36, 54, 92)
+    Accent = [System.Drawing.Color]::FromArgb(37, 99, 235)
+    AccentDark = [System.Drawing.Color]::FromArgb(29, 78, 216)
+    Green = [System.Drawing.Color]::FromArgb(22, 163, 74)
+    Bg = [System.Drawing.Color]::FromArgb(243, 246, 251)
+    Card = [System.Drawing.Color]::White
+    Text = [System.Drawing.Color]::FromArgb(31, 41, 55)
+    Muted = [System.Drawing.Color]::FromArgb(107, 114, 128)
+    Border = [System.Drawing.Color]::FromArgb(226, 232, 240)
+    Danger = [System.Drawing.Color]::FromArgb(220, 38, 38)
+}
+$FontMain = New-Object System.Drawing.Font("Microsoft YaHei UI", 10)
+$FontSmall = New-Object System.Drawing.Font("Microsoft YaHei UI", 9)
+$FontTitle = New-Object System.Drawing.Font("Microsoft YaHei UI", 15, [System.Drawing.FontStyle]::Bold)
+$FontCardTitle = New-Object System.Drawing.Font("Microsoft YaHei UI", 11, [System.Drawing.FontStyle]::Bold)
+
+function Set-Rounded($Ctrl, $Radius) {
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $w = $Ctrl.Width; $h = $Ctrl.Height; $r = $Radius
+    $path.AddArc(0, 0, $r, $r, 180, 90)
+    $path.AddArc($w - $r, 0, $r, $r, 270, 90)
+    $path.AddArc($w - $r, $h - $r, $r, $r, 0, 90)
+    $path.AddArc(0, $h - $r, $r, $r, 90, 90)
+    $path.CloseFigure()
+    $Ctrl.Region = New-Object System.Drawing.Region($path)
 }
 
+function New-Button($Text, $X, $Y, $W, $H, $Kind) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $Text
+    $b.Location = New-Object System.Drawing.Point($X, $Y)
+    $b.Size = New-Object System.Drawing.Size($W, $H)
+    $b.FlatStyle = "Flat"
+    $b.Font = $FontMain
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    if ($Kind -eq "primary") {
+        $b.BackColor = $C.Accent; $b.ForeColor = [System.Drawing.Color]::White
+        $b.FlatAppearance.BorderSize = 0
+        $b.FlatAppearance.MouseOverBackColor = $C.AccentDark
+    } elseif ($Kind -eq "green") {
+        $b.BackColor = $C.Green; $b.ForeColor = [System.Drawing.Color]::White
+        $b.FlatAppearance.BorderSize = 0
+    } elseif ($Kind -eq "danger") {
+        $b.BackColor = [System.Drawing.Color]::White; $b.ForeColor = $C.Danger
+        $b.FlatAppearance.BorderColor = $C.Border; $b.FlatAppearance.BorderSize = 1
+    } else {
+        $b.BackColor = [System.Drawing.Color]::White; $b.ForeColor = $C.Text
+        $b.FlatAppearance.BorderColor = $C.Border; $b.FlatAppearance.BorderSize = 1
+        $b.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(239, 246, 255)
+    }
+    Set-Rounded $b 10
+    return $b
+}
+
+function New-Label($Text, $X, $Y, $Font, $Color) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $Text
+    $l.Location = New-Object System.Drawing.Point($X, $Y)
+    $l.AutoSize = $true
+    if ($Font) { $l.Font = $Font }
+    if ($Color) { $l.ForeColor = $Color }
+    $l.BackColor = [System.Drawing.Color]::Transparent
+    return $l
+}
+
+function New-Card($X, $Y, $W, $H) {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Location = New-Object System.Drawing.Point($X, $Y)
+    $p.Size = New-Object System.Drawing.Size($W, $H)
+    $p.BackColor = $C.Card
+    $p.BorderStyle = "FixedSingle"
+    return $p
+}
+
+function New-TextBox($X, $Y, $W, $H, $Multi) {
+    $t = New-Object System.Windows.Forms.TextBox
+    $t.Location = New-Object System.Drawing.Point($X, $Y)
+    $t.Size = New-Object System.Drawing.Size($W, $H)
+    $t.Font = $FontMain
+    $t.BorderStyle = "FixedSingle"
+    if ($Multi) { $t.Multiline = $true; $t.ScrollBars = "Vertical" }
+    return $t
+}
+
+function New-Combo($Items, $X, $Y, $W) {
+    $c = New-Object System.Windows.Forms.ComboBox
+    $c.DropDownStyle = "DropDownList"
+    $c.Items.AddRange($Items)
+    $c.Location = New-Object System.Drawing.Point($X, $Y)
+    $c.Size = New-Object System.Drawing.Size($W, 28)
+    $c.Font = $FontMain
+    return $c
+}
+
+function New-ResultList($X, $Y, $W, $H) {
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Location = New-Object System.Drawing.Point($X, $Y)
+    $lv.Size = New-Object System.Drawing.Size($W, $H)
+    $lv.View = "Details"
+    $lv.CheckBoxes = $true
+    $lv.FullRowSelect = $true
+    $lv.GridLines = $false
+    $lv.Font = $FontMain
+    $lv.BorderStyle = "FixedSingle"
+    $lv.Columns.Add("标题", 360) | Out-Null
+    $lv.Columns.Add("作者", 150) | Out-Null
+    $lv.Columns.Add("时长", 70) | Out-Null
+    $lv.Columns.Add("平台", 90) | Out-Null
+    $lv.Columns.Add("状态 / 进度", 190) | Out-Null
+    $imgs = New-Object System.Windows.Forms.ImageList
+    $imgs.ImageSize = New-Object System.Drawing.Size(80, 45)
+    $imgs.ColorDepth = [System.Windows.Forms.ColorDepth]::Depth32Bit
+    $lv.SmallImageList = $imgs
+    return $lv
+}
+
+# ---------- Window (single page) ----------
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "浪驰下载器 v$LocalVersion"
+$form.Size = New-Object System.Drawing.Size(920, 760)
+$form.MinimumSize = New-Object System.Drawing.Size(820, 640)
+$form.StartPosition = "CenterScreen"
+$form.Font = $FontMain
+$form.BackColor = $C.Bg
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+
+# Header
+$header = New-Object System.Windows.Forms.Panel
+$header.Dock = "Top"
+$header.Height = 64
+$header.BackColor = $C.NavBg
+$form.Controls.Add($header)
+$lblLogo = New-Label "浪驰下载器" 20 10 $FontTitle ([System.Drawing.Color]::White)
+$header.Controls.Add($lblLogo)
+$lblVer = New-Label "v$LocalVersion · TikTok / YouTube 无水印下载" 22 40 $FontSmall ([System.Drawing.Color]::FromArgb(148, 180, 255))
+$header.Controls.Add($lblVer)
+$btnCheckUpdate = New-Button "检查更新" 770 16 110 34 "primary"
+$btnCheckUpdate.Anchor = "Top,Right"
+$header.Controls.Add($btnCheckUpdate)
+
+# Card: links + extract
+$cardLinks = New-Card 16 80 872 150
+$cardLinks.Anchor = "Top,Left,Right"
+$form.Controls.Add($cardLinks)
+$cardLinks.Controls.Add((New-Label "视频链接（一行一条，TK / YouTube / 主页 / 播放列表都行，分享整段文字直接粘）" 16 12 $FontCardTitle $C.Text))
+$txtLinks = New-TextBox 16 42 840 58 $true
+$txtLinks.Anchor = "Top,Left,Right"
+$cardLinks.Controls.Add($txtLinks)
+$btnExtract = New-Button "提 取" 16 108 130 34 "primary"
+$cardLinks.Controls.Add($btnExtract)
+$btnDirect = New-Button "直接下载" 158 108 130 34 "default"
+$cardLinks.Controls.Add($btnDirect)
+$lblExtractHint = New-Label "先点「提取」看标题/封面，确认没贴错再下；赶时间也可以直接下载" 302 116 $FontSmall $C.Muted
+$cardLinks.Controls.Add($lblExtractHint)
+
+# Card: extracted results
+$cardList = New-Card 16 242 872 238
+$cardList.Anchor = "Top,Left,Right"
+$form.Controls.Add($cardList)
+$cardList.Controls.Add((New-Label "提取结果（勾选要下载的）" 16 10 $FontCardTitle $C.Text))
+$btnSelAll = New-Button "全选" 600 6 76 30 "default"
+$btnSelAll.Anchor = "Top,Right"
+$cardList.Controls.Add($btnSelAll)
+$btnSelNone = New-Button "反选" 684 6 76 30 "default"
+$btnSelNone.Anchor = "Top,Right"
+$cardList.Controls.Add($btnSelNone)
+$btnDownloadSel = New-Button "下载选中" 768 6 88 30 "green"
+$btnDownloadSel.Anchor = "Top,Right"
+$cardList.Controls.Add($btnDownloadSel)
+$lvResults = New-ResultList 16 44 840 178
+$lvResults.Anchor = "Top,Left,Right"
+$cardList.Controls.Add($lvResults)
+
+# Card: settings
+$cardSet = New-Card 16 492 872 104
+$cardSet.Anchor = "Top,Left,Right"
+$form.Controls.Add($cardSet)
+$cardSet.Controls.Add((New-Label "保存文件夹" 16 14 $FontMain $C.Text))
+$txtOut = New-TextBox 92 10 520 28 $false
+$txtOut.Anchor = "Top,Left,Right"
+$cardSet.Controls.Add($txtOut)
+$btnBrowse = New-Button "更改保存文件夹" 596 9 128 30 "default"
+$btnBrowse.Anchor = "Top,Right"
+$cardSet.Controls.Add($btnBrowse)
+$btnOpen = New-Button "打开保存文件夹" 732 9 104 30 "default"
+$btnOpen.Anchor = "Top,Right"
+$cardSet.Controls.Add($btnOpen)
+
+$cardSet.Controls.Add((New-Label "清晰度" 16 56 $FontMain $C.Text))
+$cmbQuality = New-Combo @("720p", "1080p", "1440p", "2160p", "最高") 92 52 96
+$cardSet.Controls.Add($cmbQuality)
+$cardSet.Controls.Add((New-Label "格式" 202 56 $FontMain $C.Text))
+$cmbFormat = New-Combo @("mp4", "mkv") 244 52 76
+$cardSet.Controls.Add($cmbFormat)
+$cardSet.Controls.Add((New-Label "分片并发" 334 56 $FontMain $C.Text))
+$numFrag = New-Object System.Windows.Forms.NumericUpDown
+$numFrag.Minimum = 1; $numFrag.Maximum = 16; $numFrag.Value = 4
+$numFrag.Location = New-Object System.Drawing.Point(406, 52)
+$numFrag.Size = New-Object System.Drawing.Size(56, 28)
+$numFrag.Font = $FontMain
+$cardSet.Controls.Add($numFrag)
+$cardSet.Controls.Add((New-Label "代理（开 TUN 留空）" 478 56 $FontMain $C.Text))
+$txtProxy = New-TextBox 616 52 150 28 $false
+$cardSet.Controls.Add($txtProxy)
+$cardSet.Controls.Add((New-Label "Cookies" 16 86 $FontSmall $C.Muted))
+# second settings row inside taller card
+$cardSet.Height = 132
+$cmbCookies = New-Combo @("不用", "chrome", "edge", "firefox") 92 82 100
+$cardSet.Controls.Add($cmbCookies)
+$chkAutoUpdate = New-Object System.Windows.Forms.CheckBox
+$chkAutoUpdate.Text = "自动检查更新"
+$chkAutoUpdate.Location = New-Object System.Drawing.Point(214, 84)
+$chkAutoUpdate.Size = New-Object System.Drawing.Size(140, 24)
+$chkAutoUpdate.Font = $FontMain
+$chkAutoUpdate.Checked = $true
+$cardSet.Controls.Add($chkAutoUpdate)
+$btnUpdate = New-Button "更新内核" 368 80 110 30 "default"
+$cardSet.Controls.Add($btnUpdate)
+$btnStop = New-Button "停 止" 490 80 110 30 "danger"
+$btnStop.Enabled = $false
+$cardSet.Controls.Add($btnStop)
+
+# Log + status
+$txtLog = New-TextBox 16 636 872 52 $true
+$txtLog.Anchor = "Bottom,Left,Right"
+$txtLog.ReadOnly = $true
+$txtLog.Font = New-Object System.Drawing.Font("Consolas", 9)
+$txtLog.BackColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
+$form.Controls.Add($txtLog)
+$lblStatus = New-Label "就绪" 16 694 $FontMain $C.Muted
+$lblStatus.Anchor = "Bottom,Left,Right"
+$lblStatus.AutoSize = $false
+$lblStatus.Size = New-Object System.Drawing.Size(872, 24)
+$form.Controls.Add($lblStatus)
+
+function Write-Log($Text) { $txtLog.AppendText($Text + "`r`n") }
+
+# ---------- Load saved settings ----------
+$cfg = Load-Config
+$txtOut.Text = if ($cfg["output_dir"]) { $cfg["output_dir"] } else { "E:\VideoDownloaded" }
+$txtProxy.Text = $cfg["proxy"]
+$heightMap = @{ "720" = "720p"; "1080" = "1080p"; "1440" = "1440p"; "2160" = "2160p"; "9999" = "最高" }
+$cmbQuality.SelectedItem = if ($heightMap.ContainsKey($cfg["max_height"])) { $heightMap[$cfg["max_height"]] } else { "1080p" }
+$cmbFormat.SelectedItem = "mp4"
+$cmbCookies.SelectedItem = if ($cfg["cookies_browser"]) { $cfg["cookies_browser"] } else { "不用" }
+$chkAutoUpdate.Checked = ($cfg["auto_update"] -ne "0")
+$linksFile = Join-Path $Root "links.txt"
+if (Test-Path $linksFile) {
+    $saved = Extract-Urls (Get-Content $linksFile -Raw)
+    if ($saved.Count -gt 0) { $txtLinks.Text = ($saved -join "`r`n") }
+}
+
+function Save-Settings {
+    $height = switch ($cmbQuality.SelectedItem) {
+        "720p" { "720" } "1080p" { "1080" } "1440p" { "1440" } "2160p" { "2160" } default { "9999" }
+    }
+    Save-Config @{
+        output_dir = $txtOut.Text
+        max_height = $height
+        proxy = $txtProxy.Text.Trim()
+        cookies_browser = if ($cmbCookies.SelectedItem -eq "不用") { "" } else { $cmbCookies.SelectedItem }
+        auto_update = if ($chkAutoUpdate.Checked) { "1" } else { "0" }
+    }
+    return $height
+}
+
+function Get-CommonArgs {
+    $args = @()
+    if (Test-Path $Deno) { $args += @("--js-runtimes", ('"' + "deno:$Deno" + '"')) }
+    if ($txtProxy.Text.Trim()) { $args += @("--proxy", $txtProxy.Text.Trim()) }
+    if ($cmbCookies.SelectedItem -ne "不用") { $args += @("--cookies-from-browser", $cmbCookies.SelectedItem) }
+    return $args
+}
+
+# ---------- Extract (parse before download) ----------
+$script:extractJob = $null
+$script:thumbJob = $null
+$script:rows = @()
+
+$extractTimer = New-Object System.Windows.Forms.Timer
+$extractTimer.Interval = 400
+$extractTimer.Add_Tick({
+    if (-not $script:extractJob) { $extractTimer.Stop(); return }
+    if ($script:extractJob.State -eq "Running") { return }
+    $extractTimer.Stop()
+    $dir = $script:extractDir
+    Receive-Job $script:extractJob -ErrorAction SilentlyContinue | Out-Null
+    Remove-Job $script:extractJob -Force -ErrorAction SilentlyContinue
+    $script:extractJob = $null
+    $btnExtract.Enabled = $true
+    $btnExtract.Text = "提 取"
+    $allRows = @()
+    $errors = @()
+    Get-ChildItem $dir -Filter "meta*.json" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+        $idx = $_.BaseName -replace "meta", ""
+        $errFile = Join-Path $dir ("err" + $idx + ".txt")
+        $raw = Get-Content $_.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        $parsed = $null
+        if ($raw -and $raw.Trim()) {
+            try { $parsed = $raw | ConvertFrom-Json } catch { $parsed = $null }
+        }
+        if ($parsed) {
+            $src = $script:extractUrls[[int]$idx]
+            $allRows += @(ConvertTo-Rows $parsed $src)
+        } else {
+            $errText = ""
+            if (Test-Path $errFile) { $errText = Get-Content $errFile -Raw -Encoding UTF8 }
+            $errors += (Get-FriendlyError $errText)
+        }
+    }
+    $script:rows = $allRows
+    $lvResults.Items.Clear()
+    $lvResults.SmallImageList.Images.Clear()
+    foreach ($row in $allRows) {
+        $item = New-Object System.Windows.Forms.ListViewItem($row.Title)
+        $item.SubItems.Add($row.Author) | Out-Null
+        $item.SubItems.Add($row.Duration) | Out-Null
+        $item.SubItems.Add($row.Platform) | Out-Null
+        $item.SubItems.Add("待下载") | Out-Null
+        $item.Checked = $true
+        $item.Tag = $row
+        $lvResults.Items.Add($item) | Out-Null
+    }
+    foreach ($e in $errors) { Write-Log "提取失败：$e" }
+    if ($allRows.Count -gt 0) {
+        $lblStatus.Text = "提取到 $($allRows.Count) 条，勾选后点「下载选中」"
+        Write-Log "==== 提取完成：$($allRows.Count) 条 ===="
+        Start-ThumbDownload $allRows
+    } else {
+        $lblStatus.Text = "没提取到内容，看下面日志"
+        if ($errors.Count -gt 0) {
+            [System.Windows.Forms.MessageBox]::Show("提取失败：$($errors[0])", "提取") | Out-Null
+        }
+    }
+    Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+})
+
+function Start-ThumbDownload($Rows) {
+    $thumbDir = Join-Path $env:TEMP "langchi-thumbs"
+    if (Test-Path $thumbDir) { Remove-Item $thumbDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $thumbDir | Out-Null
+    $script:thumbDir = $thumbDir
+    $urls = @($Rows | ForEach-Object { $_.Thumb })
+    $script:thumbJob = Start-Job -ScriptBlock {
+        param($Urls, $Dir)
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        for ($i = 0; $i -lt $Urls.Count; $i++) {
+            if (-not $Urls[$i]) { continue }
+            try {
+                Invoke-WebRequest -Uri $Urls[$i] -OutFile (Join-Path $Dir ("$i.jpg")) -UseBasicParsing -TimeoutSec 15
+            } catch { }
+        }
+        "done"
+    } -ArgumentList (,$urls), $thumbDir
+    $thumbTimer.Start()
+}
+
+$thumbTimer = New-Object System.Windows.Forms.Timer
+$thumbTimer.Interval = 500
+$thumbTimer.Add_Tick({
+    if (-not $script:thumbJob) { $thumbTimer.Stop(); return }
+    if ($script:thumbJob.State -eq "Running") { return }
+    $thumbTimer.Stop()
+    Receive-Job $script:thumbJob -ErrorAction SilentlyContinue | Out-Null
+    Remove-Job $script:thumbJob -Force -ErrorAction SilentlyContinue
+    $script:thumbJob = $null
+    for ($i = 0; $i -lt $lvResults.Items.Count; $i++) {
+        $file = Join-Path $script:thumbDir ("$i.jpg")
+        if (Test-Path $file) {
+            try {
+                $img = [System.Drawing.Image]::FromFile($file)
+                $lvResults.SmallImageList.Images.Add($img)
+                $lvResults.Items[$i].ImageIndex = $lvResults.SmallImageList.Images.Count - 1
+                $img.Dispose()
+            } catch { }
+        }
+    }
+})
+
+$btnExtract.Add_Click({
+    $links = Extract-Urls $txtLinks.Text
+    if ($links.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show("先把视频链接贴进上面的框里，一行一条。", "提示") | Out-Null
+        return
+    }
+    if ($script:extractJob) { return }
+    try { Ensure-Engine $lblStatus } catch {
+        [System.Windows.Forms.MessageBox]::Show("引擎下载失败：$($_.Exception.Message)`n请确认 v2rayN 开着（TUN 模式）能连 GitHub。", "错误") | Out-Null
+        return
+    }
+    Save-Settings | Out-Null
+    $dir = Join-Path $env:TEMP "langchi-extract"
+    if (Test-Path $dir) { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $script:extractDir = $dir
+    $script:extractUrls = $links
+    $common = (Get-CommonArgs) -join " "
+    $btnExtract.Enabled = $false
+    $btnExtract.Text = "提取中..."
+    $lblStatus.Text = "正在解析 $($links.Count) 条链接..."
+    Write-Log "==== 开始提取 $($links.Count) 条 ===="
+    $script:extractJob = Start-Job -ScriptBlock {
+        param($YtDlpPath, $Urls, $Dir, $Common)
+        for ($i = 0; $i -lt $Urls.Count; $i++) {
+            $argStr = "-J --no-warnings --ignore-errors --playlist-end 50 $Common " + '"' + $Urls[$i] + '"'
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $YtDlpPath
+            $psi.Arguments = $argStr
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $out = $p.StandardOutput.ReadToEnd()
+            $err = $p.StandardError.ReadToEnd()
+            $p.WaitForExit()
+            [System.IO.File]::WriteAllText((Join-Path $Dir ("meta$i.json")), $out, [System.Text.Encoding]::UTF8)
+            [System.IO.File]::WriteAllText((Join-Path $Dir ("err$i.txt")), $err, [System.Text.Encoding]::UTF8)
+        }
+        "done"
+    } -ArgumentList $YtDlp, (,$links), $dir, $common
+    $extractTimer.Start()
+})
+
+$btnSelAll.Add_Click({ foreach ($it in $lvResults.Items) { $it.Checked = $true } })
+$btnSelNone.Add_Click({ foreach ($it in $lvResults.Items) { $it.Checked = -not $it.Checked } })
+
+# ---------- Download ----------
+$script:proc = $null
+$script:stopped = $false
+$script:queue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+$script:currentItem = $null
+
+function Set-ItemStatus($Item, $Text) {
+    if ($Item -and $Item.SubItems.Count -gt 4) { $Item.SubItems[4].Text = $Text }
+}
+
+$dlTimer = New-Object System.Windows.Forms.Timer
+$dlTimer.Interval = 200
+$dlTimer.Add_Tick({
+    $line = $null
+    while ($script:queue.TryDequeue([ref]$line)) {
+        if (-not $line) { continue }
+        if ($line -match "\[download\]\s+Destination:\s+(.+)$") {
+            $dest = $matches[1]
+            foreach ($it in $lvResults.Items) {
+                if ($it.Tag.Id -and $dest -match [regex]::Escape("[" + $it.Tag.Id + "]")) {
+                    if ($script:currentItem -and $script:currentItem -ne $it) {
+                        Set-ItemStatus $script:currentItem "完成"
+                    }
+                    $script:currentItem = $it
+                    Set-ItemStatus $it "下载中..."
+                    break
+                }
+            }
+            Write-Log $line
+        } elseif ($line -match "\[download\]\s+([\d\.]+)%\s+of\s+~?\s*(\S+)\s+at\s+(\S+)\s+ETA\s+(\S+)") {
+            $pct = $matches[1]; $speed = $matches[3]; $eta = $matches[4]
+            $lblStatus.Text = "下载中 $pct% · $speed · 剩余 $eta"
+            if ($script:currentItem) { Set-ItemStatus $script:currentItem "$pct% · $speed" }
+        } elseif ($line -match "has already been downloaded") {
+            Write-Log $line
+            if ($script:currentItem) { Set-ItemStatus $script:currentItem "已下过，跳过" }
+        } elseif ($line -match "ERROR") {
+            Write-Log $line
+            if ($script:currentItem) { Set-ItemStatus $script:currentItem "失败" }
+        } else {
+            Write-Log $line
+        }
+    }
+    if ($script:proc -and $script:proc.HasExited) {
+        $dlTimer.Stop()
+        $btnDirect.Enabled = $true
+        $btnDownloadSel.Enabled = $true
+        $btnStop.Enabled = $false
+        if ($script:stopped) {
+            $lblStatus.Text = "已停止"
+            if ($script:currentItem) { Set-ItemStatus $script:currentItem "已停止" }
+        } else {
+            if ($script:currentItem) { Set-ItemStatus $script:currentItem "完成" }
+            foreach ($it in $lvResults.Items) {
+                if ($it.Checked -and $it.SubItems[4].Text -eq "下载中...") { Set-ItemStatus $it "完成" }
+            }
+            $lblStatus.Text = "完成。文件在 $($txtOut.Text)"
+            Write-Log "==== 完成 ===="
+        }
+        $script:stopped = $false
+        $script:proc = $null
+        $script:currentItem = $null
+    }
+})
+
+function Start-YtDlp($Arguments) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $YtDlp
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $script:proc = New-Object System.Diagnostics.Process
+    $script:proc.StartInfo = $psi
+    $action = { if ($EventArgs.Data) { $Event.MessageData.Enqueue($EventArgs.Data) } }
+    Register-ObjectEvent -InputObject $script:proc -EventName OutputDataReceived -Action $action -MessageData $script:queue | Out-Null
+    Register-ObjectEvent -InputObject $script:proc -EventName ErrorDataReceived -Action $action -MessageData $script:queue | Out-Null
+    $script:proc.Start() | Out-Null
+    $script:proc.BeginOutputReadLine()
+    $script:proc.BeginErrorReadLine()
+    $dlTimer.Start()
+}
+
+function Start-Download($Links) {
+    if ($Links.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show("没有要下载的链接。先贴链接点「提取」，或勾选提取结果。", "提示") | Out-Null
+        return
+    }
+    try { Ensure-Engine $lblStatus } catch {
+        [System.Windows.Forms.MessageBox]::Show("引擎下载失败：$($_.Exception.Message)`n请确认 v2rayN 开着（TUN 模式）能连 GitHub。", "错误") | Out-Null
+        return
+    }
+    $height = Save-Settings
+    $batchFile = Join-Path $Root "links_gui.txt"
+    Set-Content -Path $batchFile -Value $Links -Encoding UTF8
+    if (-not (Test-Path $txtOut.Text)) { New-Item -ItemType Directory -Path $txtOut.Text | Out-Null }
+    $fmt = $cmbFormat.SelectedItem
+    $outTemplate = Join-Path $txtOut.Text "%(uploader)s - %(title).80B [%(id)s].%(ext)s"
+    $argList = @(
+        "--ffmpeg-location", ('"' + $Bin + '"'),
+        "-f", ('"' + "bv*[height<=$height][ext=mp4]+ba[ext=m4a]/b[height<=$height][ext=mp4]/bv*[height<=$height]+ba/b" + '"'),
+        "--merge-output-format", $fmt,
+        "-o", ('"' + $outTemplate + '"'),
+        "--embed-thumbnail",
+        "--concurrent-fragments", $numFrag.Value,
+        "--retries", "10",
+        "--fragment-retries", "10",
+        "--ignore-errors",
+        "--download-archive", ('"' + (Join-Path $Root 'archive.txt') + '"'),
+        "--no-mtime",
+        "--progress", "--newline"
+    )
+    $argList += Get-CommonArgs
+    $argList += @("-a", ('"' + $batchFile + '"'))
+    Write-Log "==== 开始下载 $($Links.Count) 条 ===="
+    $btnDirect.Enabled = $false
+    $btnDownloadSel.Enabled = $false
+    $btnStop.Enabled = $true
+    $lblStatus.Text = "下载中..."
+    Start-YtDlp ($argList -join " ")
+}
+
+$btnDirect.Add_Click({ Start-Download (Extract-Urls $txtLinks.Text) })
+$btnDownloadSel.Add_Click({
+    $links = @()
+    foreach ($it in $lvResults.Items) {
+        if ($it.Checked) {
+            $links += $it.Tag.Url
+            Set-ItemStatus $it "排队中"
+        }
+    }
+    Start-Download $links
+})
+$btnStop.Add_Click({
+    if ($script:proc -and -not $script:proc.HasExited) {
+        $script:stopped = $true
+        & taskkill.exe /PID $script:proc.Id /T /F | Out-Null
+        Write-Log "==== 已停止 ===="
+    }
+})
+$btnBrowse.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    if ($dlg.ShowDialog() -eq "OK") { $txtOut.Text = $dlg.SelectedPath }
+})
+$btnOpen.Add_Click({
+    if (-not (Test-Path $txtOut.Text)) { New-Item -ItemType Directory -Path $txtOut.Text | Out-Null }
+    Start-Process explorer.exe $txtOut.Text
+})
+$btnUpdate.Add_Click({
+    try { Ensure-Engine $lblStatus } catch {
+        [System.Windows.Forms.MessageBox]::Show("引擎下载失败：$($_.Exception.Message)", "错误") | Out-Null
+        return
+    }
+    Write-Log "==== 更新内核 ===="
+    $btnDirect.Enabled = $false
+    $btnDownloadSel.Enabled = $false
+    $btnStop.Enabled = $true
+    Start-YtDlp "-U"
+})
+
 # ---------- Online update ----------
-# Update source: GitHub Releases of $UpdateRepo. Only script files are
-# replaced; config.txt, links.txt, links_gui.txt, archive.txt and the
-# downloaded engine in bin\ are never touched.
+# Only script files are replaced; config.txt, links.txt, archive.txt
+# and the downloaded engine in bin\ are never touched.
 $script:updateJob = $null
 $script:updateManual = $false
 
@@ -134,8 +835,6 @@ function Apply-Update($AssetName, $AssetUrl, $AssetSize, $ShaUrl, $NewVersion) {
             $pkgVersion = (Get-Content $pkgVersionFile -Raw).Trim().TrimStart("v", "V")
             if ($pkgVersion -ne $NewVersion) { throw "更新包版本对不上（包内 $pkgVersion，发布 $NewVersion）" }
         }
-        # Whitelist: replace program files only. User files (config.txt,
-        # links.txt, archive.txt) and bin\ engine stay untouched.
         foreach ($name in @("gui.ps1", "engine.ps1", "START-GUI.bat", "START.bat", "UPDATE.bat", "README.txt", "version.txt")) {
             $src = Join-Path $pkgRoot $name
             if (Test-Path $src) { Copy-Item $src (Join-Path $Root $name) -Force }
@@ -162,7 +861,6 @@ function Start-UpdateCheck($Manual) {
         $btnCheckUpdate.Enabled = $false
         $lblStatus.Text = "正在检查更新..."
     }
-    # Background job so a slow/no network never freezes the window.
     $script:updateJob = Start-Job -ScriptBlock {
         param($Repo)
         try {
@@ -190,7 +888,6 @@ $updateTimer.Add_Tick({
     $manual = $script:updateManual
     $script:updateManual = $false
     if ($manual) { $lblStatus.Text = "就绪" }
-    # Silent (startup) check: any failure just does nothing.
     if ($lines.Count -eq 0 -or $lines[0] -notmatch "^OK\s+v?(.+)$") {
         if ($manual) {
             [System.Windows.Forms.MessageBox]::Show("检查更新失败，可能是网络连不上 GitHub（开 TUN 再试）。软件照常用没问题。", "检查更新") | Out-Null
@@ -225,321 +922,7 @@ $updateTimer.Add_Tick({
     if ($answer -eq "Yes") { Apply-Update $zipName $zipUrl $zipSize $shaUrl $newVersion }
 })
 
-# ---------- Window ----------
-$form = New-Object System.Windows.Forms.Form
-$form.Text = "浪驰下载器 v$LocalVersion"
-$form.Size = New-Object System.Drawing.Size(780, 680)
-$form.StartPosition = "CenterScreen"
-$form.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 10)
-$form.MinimumSize = New-Object System.Drawing.Size(640, 520)
-
-$lblLinks = New-Object System.Windows.Forms.Label
-$lblLinks.Text = "视频链接（一行一条，TK / YouTube / 主页 / 播放列表都行）"
-$lblLinks.Location = New-Object System.Drawing.Point(14, 10)
-$lblLinks.AutoSize = $true
-$form.Controls.Add($lblLinks)
-
-$txtLinks = New-Object System.Windows.Forms.TextBox
-$txtLinks.Multiline = $true
-$txtLinks.ScrollBars = "Vertical"
-$txtLinks.Location = New-Object System.Drawing.Point(14, 36)
-$txtLinks.Size = New-Object System.Drawing.Size(732, 104)
-$txtLinks.Anchor = "Top,Left,Right"
-$form.Controls.Add($txtLinks)
-
-$lblOut = New-Object System.Windows.Forms.Label
-$lblOut.Text = "输出目录"
-$lblOut.Location = New-Object System.Drawing.Point(14, 152)
-$lblOut.AutoSize = $true
-$form.Controls.Add($lblOut)
-
-$txtOut = New-Object System.Windows.Forms.TextBox
-$txtOut.Location = New-Object System.Drawing.Point(92, 148)
-$txtOut.Size = New-Object System.Drawing.Size(560, 26)
-$txtOut.Anchor = "Top,Left,Right"
-$form.Controls.Add($txtOut)
-
-$btnBrowse = New-Object System.Windows.Forms.Button
-$btnBrowse.Text = "浏览..."
-$btnBrowse.Location = New-Object System.Drawing.Point(662, 147)
-$btnBrowse.Size = New-Object System.Drawing.Size(84, 28)
-$btnBrowse.Anchor = "Top,Right"
-$form.Controls.Add($btnBrowse)
-
-$lblQuality = New-Object System.Windows.Forms.Label
-$lblQuality.Text = "清晰度"
-$lblQuality.Location = New-Object System.Drawing.Point(14, 190)
-$lblQuality.AutoSize = $true
-$form.Controls.Add($lblQuality)
-
-$cmbQuality = New-Object System.Windows.Forms.ComboBox
-$cmbQuality.DropDownStyle = "DropDownList"
-$cmbQuality.Items.AddRange(@("720p", "1080p", "1440p", "2160p", "最高"))
-$cmbQuality.Location = New-Object System.Drawing.Point(92, 186)
-$cmbQuality.Size = New-Object System.Drawing.Size(100, 26)
-$form.Controls.Add($cmbQuality)
-
-$lblFormat = New-Object System.Windows.Forms.Label
-$lblFormat.Text = "格式"
-$lblFormat.Location = New-Object System.Drawing.Point(212, 190)
-$lblFormat.AutoSize = $true
-$form.Controls.Add($lblFormat)
-
-$cmbFormat = New-Object System.Windows.Forms.ComboBox
-$cmbFormat.DropDownStyle = "DropDownList"
-$cmbFormat.Items.AddRange(@("mp4", "mkv"))
-$cmbFormat.Location = New-Object System.Drawing.Point(262, 186)
-$cmbFormat.Size = New-Object System.Drawing.Size(80, 26)
-$form.Controls.Add($cmbFormat)
-
-$lblFrag = New-Object System.Windows.Forms.Label
-$lblFrag.Text = "分片并发"
-$lblFrag.Location = New-Object System.Drawing.Point(362, 190)
-$lblFrag.AutoSize = $true
-$form.Controls.Add($lblFrag)
-
-$numFrag = New-Object System.Windows.Forms.NumericUpDown
-$numFrag.Minimum = 1
-$numFrag.Maximum = 16
-$numFrag.Value = 4
-$numFrag.Location = New-Object System.Drawing.Point(442, 186)
-$numFrag.Size = New-Object System.Drawing.Size(60, 26)
-$form.Controls.Add($numFrag)
-
-$lblProxy = New-Object System.Windows.Forms.Label
-$lblProxy.Text = "代理（开 TUN 留空）"
-$lblProxy.Location = New-Object System.Drawing.Point(14, 228)
-$lblProxy.AutoSize = $true
-$form.Controls.Add($lblProxy)
-
-$txtProxy = New-Object System.Windows.Forms.TextBox
-$txtProxy.Location = New-Object System.Drawing.Point(180, 224)
-$txtProxy.Size = New-Object System.Drawing.Size(240, 26)
-$form.Controls.Add($txtProxy)
-
-$lblCookies = New-Object System.Windows.Forms.Label
-$lblCookies.Text = "Cookies"
-$lblCookies.Location = New-Object System.Drawing.Point(440, 228)
-$lblCookies.AutoSize = $true
-$form.Controls.Add($lblCookies)
-
-$cmbCookies = New-Object System.Windows.Forms.ComboBox
-$cmbCookies.DropDownStyle = "DropDownList"
-$cmbCookies.Items.AddRange(@("不用", "chrome", "edge", "firefox"))
-$cmbCookies.Location = New-Object System.Drawing.Point(512, 224)
-$cmbCookies.Size = New-Object System.Drawing.Size(100, 26)
-$form.Controls.Add($cmbCookies)
-
-$btnStart = New-Object System.Windows.Forms.Button
-$btnStart.Text = "开始下载"
-$btnStart.Location = New-Object System.Drawing.Point(14, 264)
-$btnStart.Size = New-Object System.Drawing.Size(130, 38)
-$btnStart.BackColor = [System.Drawing.Color]::FromArgb(0, 120, 215)
-$btnStart.ForeColor = [System.Drawing.Color]::White
-$btnStart.FlatStyle = "Flat"
-$form.Controls.Add($btnStart)
-
-$btnStop = New-Object System.Windows.Forms.Button
-$btnStop.Text = "停止"
-$btnStop.Location = New-Object System.Drawing.Point(156, 264)
-$btnStop.Size = New-Object System.Drawing.Size(90, 38)
-$btnStop.Enabled = $false
-$form.Controls.Add($btnStop)
-
-$btnUpdate = New-Object System.Windows.Forms.Button
-$btnUpdate.Text = "更新内核"
-$btnUpdate.Location = New-Object System.Drawing.Point(258, 264)
-$btnUpdate.Size = New-Object System.Drawing.Size(110, 38)
-$form.Controls.Add($btnUpdate)
-
-$btnOpen = New-Object System.Windows.Forms.Button
-$btnOpen.Text = "打开输出文件夹"
-$btnOpen.Location = New-Object System.Drawing.Point(380, 264)
-$btnOpen.Size = New-Object System.Drawing.Size(150, 38)
-$form.Controls.Add($btnOpen)
-
-$btnCheckUpdate = New-Object System.Windows.Forms.Button
-$btnCheckUpdate.Text = "检查更新"
-$btnCheckUpdate.Location = New-Object System.Drawing.Point(542, 264)
-$btnCheckUpdate.Size = New-Object System.Drawing.Size(110, 38)
-$form.Controls.Add($btnCheckUpdate)
-
-$chkAutoUpdate = New-Object System.Windows.Forms.CheckBox
-$chkAutoUpdate.Text = "自动检查更新"
-$chkAutoUpdate.Location = New-Object System.Drawing.Point(622, 226)
-$chkAutoUpdate.Size = New-Object System.Drawing.Size(124, 24)
-$chkAutoUpdate.Checked = $true
-$form.Controls.Add($chkAutoUpdate)
-
-$txtLog = New-Object System.Windows.Forms.TextBox
-$txtLog.Multiline = $true
-$txtLog.ReadOnly = $true
-$txtLog.ScrollBars = "Vertical"
-$txtLog.Location = New-Object System.Drawing.Point(14, 316)
-$txtLog.Size = New-Object System.Drawing.Size(732, 276)
-$txtLog.Anchor = "Top,Bottom,Left,Right"
-$txtLog.Font = New-Object System.Drawing.Font("Consolas", 9)
-$form.Controls.Add($txtLog)
-
-$lblStatus = New-Object System.Windows.Forms.Label
-$lblStatus.Text = "就绪"
-$lblStatus.Location = New-Object System.Drawing.Point(14, 602)
-$lblStatus.Size = New-Object System.Drawing.Size(732, 24)
-$lblStatus.Anchor = "Bottom,Left,Right"
-$form.Controls.Add($lblStatus)
-
-# ---------- Load saved settings ----------
-$cfg = Load-Config
-$txtOut.Text = if ($cfg["output_dir"]) { $cfg["output_dir"] } else { "E:\VideoDownloaded" }
-$txtProxy.Text = $cfg["proxy"]
-$heightMap = @{ "720" = "720p"; "1080" = "1080p"; "1440" = "1440p"; "2160" = "2160p"; "9999" = "最高" }
-$cmbQuality.SelectedItem = if ($heightMap.ContainsKey($cfg["max_height"])) { $heightMap[$cfg["max_height"]] } else { "1080p" }
-$cmbFormat.SelectedItem = "mp4"
-$cmbCookies.SelectedItem = if ($cfg["cookies_browser"]) { $cfg["cookies_browser"] } else { "不用" }
-$chkAutoUpdate.Checked = ($cfg["auto_update"] -ne "0")
-$linksFile = Join-Path $Root "links.txt"
-if (Test-Path $linksFile) {
-    $saved = Extract-Urls (Get-Content $linksFile -Raw)
-    if ($saved.Count -gt 0) { $txtLinks.Text = ($saved -join "`r`n") }
-}
-
-# ---------- Download engine ----------
-$script:proc = $null
-$script:stopped = $false
-$script:queue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
-
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 200
-$timer.Add_Tick({
-    $line = $null
-    while ($script:queue.TryDequeue([ref]$line)) {
-        if ($line) {
-            $txtLog.AppendText($line + "`r`n")
-            if ($line -match "\[download\]\s+([\d\.]+%)") {
-                $lblStatus.Text = "下载中 $line"
-            }
-        }
-    }
-    if ($script:proc -and $script:proc.HasExited) {
-        $timer.Stop()
-        $btnStart.Enabled = $true
-        $btnStop.Enabled = $false
-        if ($script:stopped) {
-            $lblStatus.Text = "已停止"
-        } else {
-            $lblStatus.Text = "完成。文件在 $($txtOut.Text)"
-            $txtLog.AppendText("==== 完成 ====`r`n")
-        }
-        $script:stopped = $false
-        $script:proc = $null
-    }
-})
-
-function Start-YtDlp($Arguments) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $YtDlp
-    $psi.Arguments = $Arguments
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    $script:proc = New-Object System.Diagnostics.Process
-    $script:proc.StartInfo = $psi
-    $action = { if ($EventArgs.Data) { $Event.MessageData.Enqueue($EventArgs.Data) } }
-    Register-ObjectEvent -InputObject $script:proc -EventName OutputDataReceived -Action $action -MessageData $script:queue | Out-Null
-    Register-ObjectEvent -InputObject $script:proc -EventName ErrorDataReceived -Action $action -MessageData $script:queue | Out-Null
-    $script:proc.Start() | Out-Null
-    $script:proc.BeginOutputReadLine()
-    $script:proc.BeginErrorReadLine()
-    $timer.Start()
-}
-
-$btnBrowse.Add_Click({
-    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    if ($dlg.ShowDialog() -eq "OK") { $txtOut.Text = $dlg.SelectedPath }
-})
-
-$btnOpen.Add_Click({
-    if (-not (Test-Path $txtOut.Text)) { New-Item -ItemType Directory -Path $txtOut.Text | Out-Null }
-    Start-Process explorer.exe $txtOut.Text
-})
-
-$btnStart.Add_Click({
-    $links = Extract-Urls $txtLinks.Text
-    if ($links.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("先把视频链接贴进上面的框里，一行一条。", "提示") | Out-Null
-        return
-    }
-    try { Ensure-Engine $lblStatus } catch {
-        [System.Windows.Forms.MessageBox]::Show("引擎下载失败：$($_.Exception.Message)`n请确认 v2rayN 开着（TUN 模式）能连 GitHub。", "错误") | Out-Null
-        return
-    }
-    $height = switch ($cmbQuality.SelectedItem) {
-        "720p" { "720" } "1080p" { "1080" } "1440p" { "1440" } "2160p" { "2160" } default { "9999" }
-    }
-    $cookies = if ($cmbCookies.SelectedItem -eq "不用") { "" } else { $cmbCookies.SelectedItem }
-    Save-Config @{
-        output_dir = $txtOut.Text
-        max_height = $height
-        proxy = $txtProxy.Text.Trim()
-        cookies_browser = $cookies
-        auto_update = if ($chkAutoUpdate.Checked) { "1" } else { "0" }
-    }
-    $batchFile = Join-Path $Root "links_gui.txt"
-    Set-Content -Path $batchFile -Value $links -Encoding UTF8
-    if (-not (Test-Path $txtOut.Text)) { New-Item -ItemType Directory -Path $txtOut.Text | Out-Null }
-
-    $fmt = $cmbFormat.SelectedItem
-    $outTemplate = Join-Path $txtOut.Text "%(uploader)s - %(title).80B [%(id)s].%(ext)s"
-    $argList = @(
-        "--ffmpeg-location", ('"' + $Bin + '"'),
-        "-f", ('"' + "bv*[height<=$height][ext=mp4]+ba[ext=m4a]/b[height<=$height][ext=mp4]/bv*[height<=$height]+ba/b" + '"'),
-        "--merge-output-format", $fmt,
-        "-o", ('"' + $outTemplate + '"'),
-        "--embed-thumbnail",
-        "--concurrent-fragments", $numFrag.Value,
-        "--retries", "10",
-        "--fragment-retries", "10",
-        "--ignore-errors",
-        "--download-archive", ('"' + (Join-Path $Root 'archive.txt') + '"'),
-        "--no-mtime",
-        "--progress", "--newline"
-    )
-    if (Test-Path $Deno) { $argList += @("--js-runtimes", ('"' + "deno:$Deno" + '"')) }
-    if ($txtProxy.Text.Trim()) { $argList += @("--proxy", $txtProxy.Text.Trim()) }
-    if ($cookies) { $argList += @("--cookies-from-browser", $cookies) }
-    $argList += @("-a", ('"' + $batchFile + '"'))
-
-    $txtLog.AppendText("==== 开始下载 $($links.Count) 条 ====`r`n")
-    $btnStart.Enabled = $false
-    $btnStop.Enabled = $true
-    $lblStatus.Text = "下载中..."
-    Start-YtDlp ($argList -join " ")
-})
-
-$btnStop.Add_Click({
-    if ($script:proc -and -not $script:proc.HasExited) {
-        $script:stopped = $true
-        & taskkill.exe /PID $script:proc.Id /T /F | Out-Null
-        $txtLog.AppendText("==== 已停止 ====`r`n")
-    }
-})
-
-$btnUpdate.Add_Click({
-    try { Ensure-Engine $lblStatus } catch {
-        [System.Windows.Forms.MessageBox]::Show("引擎下载失败：$($_.Exception.Message)", "错误") | Out-Null
-        return
-    }
-    $txtLog.AppendText("==== 更新内核 ====`r`n")
-    $btnStart.Enabled = $false
-    $btnStop.Enabled = $true
-    Start-YtDlp "-U"
-})
-
 $btnCheckUpdate.Add_Click({ Start-UpdateCheck $true })
-
 $chkAutoUpdate.Add_CheckedChanged({
     $c = Load-Config
     if (-not $c["output_dir"]) { $c["output_dir"] = $txtOut.Text }
@@ -552,7 +935,7 @@ $chkAutoUpdate.Add_CheckedChanged({
 
 $form.Add_Shown({
     if (-not (Test-Path $YtDlp)) {
-        $lblStatus.Text = "首次运行将自动下载引擎（约 150MB），点「开始下载」时进行"
+        $lblStatus.Text = "首次运行将自动下载引擎（约 150MB），点「提取」或「直接下载」时进行"
     }
     if ($chkAutoUpdate.Checked) { Start-UpdateCheck $false }
 })
