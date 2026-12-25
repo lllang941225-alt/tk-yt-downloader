@@ -332,6 +332,13 @@ $lblLogo = New-Label "浪驰下载器" 20 10 $FontTitle ([System.Drawing.Color]:
 $header.Controls.Add($lblLogo)
 $lblVer = New-Label "v$LocalVersion · TikTok / YouTube 无水印下载" 22 40 $FontSmall ([System.Drawing.Color]::FromArgb(148, 180, 255))
 $header.Controls.Add($lblVer)
+$script:mode = "link"
+$btnModeLink = New-Button "链接下载" 430 16 130 34 "primary"
+$btnModeLink.Anchor = "Top,Right"
+$header.Controls.Add($btnModeLink)
+$btnModeHome = New-Button "主页批量下载" 570 16 150 34 "default"
+$btnModeHome.Anchor = "Top,Right"
+$header.Controls.Add($btnModeHome)
 $btnCheckUpdate = New-Button "检查更新" 770 16 110 34 "primary"
 $btnCheckUpdate.Anchor = "Top,Right"
 $header.Controls.Add($btnCheckUpdate)
@@ -340,7 +347,8 @@ $header.Controls.Add($btnCheckUpdate)
 $cardLinks = New-Card 16 80 872 150
 $cardLinks.Anchor = "Top,Left,Right"
 $form.Controls.Add($cardLinks)
-$cardLinks.Controls.Add((New-Label "视频链接（一行一条，TK / YouTube / 主页 / 播放列表都行，分享整段文字直接粘）" 16 12 $FontCardTitle $C.Text))
+$lblLinksTitle = New-Label "视频链接（一行一条，分享整段文字直接粘）" 16 12 $FontCardTitle $C.Text
+$cardLinks.Controls.Add($lblLinksTitle)
 $txtLinks = New-TextBox 16 42 840 58 $true
 $txtLinks.Anchor = "Top,Left,Right"
 $cardLinks.Controls.Add($txtLinks)
@@ -350,6 +358,38 @@ $btnDirect = New-Button "直接下载" 158 108 130 34 "default"
 $cardLinks.Controls.Add($btnDirect)
 $lblExtractHint = New-Label "先点「提取」看标题/封面，确认没贴错再下；赶时间也可以直接下载" 302 116 $FontSmall $C.Muted
 $cardLinks.Controls.Add($lblExtractHint)
+$lblLimit = New-Label "提取条数" 620 116 $FontMain $C.Text
+$lblLimit.Visible = $false
+$cardLinks.Controls.Add($lblLimit)
+$numLimit = New-Object System.Windows.Forms.NumericUpDown
+$numLimit.Minimum = 1; $numLimit.Maximum = 200; $numLimit.Value = 30
+$numLimit.Location = New-Object System.Drawing.Point(692, 110)
+$numLimit.Size = New-Object System.Drawing.Size(64, 28)
+$numLimit.Font = $FontMain
+$numLimit.Visible = $false
+$cardLinks.Controls.Add($numLimit)
+$lblLimitUnit = New-Label "条" 762 116 $FontMain $C.Text
+$lblLimitUnit.Visible = $false
+$cardLinks.Controls.Add($lblLimitUnit)
+
+function Set-Mode($Mode) {
+    $script:mode = $Mode
+    if ($Mode -eq "home") {
+        $btnModeHome.BackColor = $C.Accent; $btnModeHome.ForeColor = [System.Drawing.Color]::White
+        $btnModeLink.BackColor = [System.Drawing.Color]::White; $btnModeLink.ForeColor = $C.Text
+        $lblLinksTitle.Text = "主页 / 播放列表链接（贴一个主页或播放列表链接）"
+        $lblExtractHint.Text = "点「提取」列出条目，勾选后批量下载"
+        $lblLimit.Visible = $true; $numLimit.Visible = $true; $lblLimitUnit.Visible = $true
+    } else {
+        $btnModeLink.BackColor = $C.Accent; $btnModeLink.ForeColor = [System.Drawing.Color]::White
+        $btnModeHome.BackColor = [System.Drawing.Color]::White; $btnModeHome.ForeColor = $C.Text
+        $lblLinksTitle.Text = "视频链接（一行一条，分享整段文字直接粘）"
+        $lblExtractHint.Text = "先点「提取」看标题/封面，确认没贴错再下；赶时间也可以直接下载"
+        $lblLimit.Visible = $false; $numLimit.Visible = $false; $lblLimitUnit.Visible = $false
+    }
+}
+$btnModeLink.Add_Click({ Set-Mode "link" })
+$btnModeHome.Add_Click({ Set-Mode "home" })
 
 # Card: extracted results
 $cardList = New-Card 16 242 872 238
@@ -593,14 +633,15 @@ $btnExtract.Add_Click({
     $script:extractDir = $dir
     $script:extractUrls = $links
     $common = (Get-CommonArgs) -join " "
+    $limit = if ($script:mode -eq "home") { [int]$numLimit.Value } else { 50 }
     $btnExtract.Enabled = $false
     $btnExtract.Text = "提取中..."
     $lblStatus.Text = "正在解析 $($links.Count) 条链接..."
     Write-Log "==== 开始提取 $($links.Count) 条 ===="
     $script:extractJob = Start-Job -ScriptBlock {
-        param($YtDlpPath, $Urls, $Dir, $Common)
+        param($YtDlpPath, $Urls, $Dir, $Common, $Limit)
         for ($i = 0; $i -lt $Urls.Count; $i++) {
-            $argStr = "-J --no-warnings --ignore-errors --playlist-end 50 $Common " + '"' + $Urls[$i] + '"'
+            $argStr = "-J --no-warnings --ignore-errors --playlist-end $Limit $Common " + '"' + $Urls[$i] + '"'
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $YtDlpPath
             $psi.Arguments = $argStr
@@ -618,7 +659,7 @@ $btnExtract.Add_Click({
             [System.IO.File]::WriteAllText((Join-Path $Dir ("err$i.txt")), $err, [System.Text.Encoding]::UTF8)
         }
         "done"
-    } -ArgumentList $YtDlp, (,$links), $dir, $common
+    } -ArgumentList $YtDlp, (,$links), $dir, $common, $limit
     $extractTimer.Start()
 })
 
@@ -741,6 +782,7 @@ function Start-Download($Links) {
         "--progress", "--newline"
     )
     $argList += Get-CommonArgs
+    if ($script:mode -eq "home") { $argList += @("--playlist-end", [int]$numLimit.Value) }
     $argList += @("-a", ('"' + $batchFile + '"'))
     Write-Log "==== 开始下载 $($Links.Count) 条 ===="
     $btnDirect.Enabled = $false
