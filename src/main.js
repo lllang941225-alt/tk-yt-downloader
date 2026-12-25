@@ -2,7 +2,7 @@
 // 浪驰下载器 v5 — Electron 版，界面与「muse 浪潮专用多开」同风格。
 // 功能对齐 PowerShell 版 v4.1.2：双模式（链接下载/主页批量）、提取预览、
 // 浏览量+时间筛选、勾选下载、逐条进度、保存文件夹、清晰度/格式/分片并发、
-// 代理、Cookies 浏览器（默认 chrome）、更新内核、在线更新。
+// 代理、Cookies 浏览器（默认不用）、更新内核、在线更新。
 // 引擎 yt-dlp/ffmpeg/deno 首次运行自动下载到 userData/bin；
 // 老版 config.txt/archive.txt/bin 若在程序目录旁存在则兼容读取。
 const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, clipboard, nativeImage, net: electronNet } = require('electron');
@@ -43,7 +43,8 @@ function defaultSettings() {
     format: 'mp4',
     fragments: 8,
     proxy: '',
-    cookiesBrowser: 'chrome', // 默认固定 chrome
+    cookiesBrowser: '', // 默认不用 Cookies（v5.0.6 起，覆盖旧默认 chrome）
+    cookiesDefaultNone: true, // v5.0.6 一次性迁移标记
     autoUpdate: true,
     retryEnabled: true, // 下载/解析失败自动重试
     retryIntervalSec: 60, // 重试间隔（秒），默认一分钟
@@ -69,8 +70,8 @@ function importLegacyConfig() {
     if (cfg.output_dir) s.outputDir = cfg.output_dir;
     if (cfg.max_height) s.maxHeight = cfg.max_height;
     if (cfg.proxy != null) s.proxy = cfg.proxy;
-    // 老版 cookies 留空时新版默认 chrome；老版明确填了就用老版的
-    if (cfg.cookies_browser) s.cookiesBrowser = cfg.cookies_browser;
+    // Cookies 默认不用；老版填 chrome 的也迁移成不用，其他浏览器保留
+    if (cfg.cookies_browser && cfg.cookies_browser !== 'chrome') s.cookiesBrowser = cfg.cookies_browser;
     if (cfg.auto_update != null) s.autoUpdate = cfg.auto_update !== '0';
     const linksFile = path.join(dir, 'links.txt');
     if (fs.existsSync(linksFile)) {
@@ -87,12 +88,21 @@ function loadSettings() {
   try {
     const saved = JSON.parse(fs.readFileSync(f, 'utf8'));
     settings = { ...defaultSettings(), ...saved };
+    let migrated = false;
     // v5.0.4：旧默认 5 秒一次性迁移为 60 秒（之后用户手动改回 5 不再覆盖）
     if (!saved.retryIntervalDefault60) {
       if (saved.retryIntervalSec === 5) settings.retryIntervalSec = 60;
       settings.retryIntervalDefault60 = true;
-      saveSettings();
+      migrated = true;
     }
+    // v5.0.6：Cookies 默认改「不用」，当前是 chrome 的一次性迁移并保存
+    // （之后用户手动改回 chrome 不再覆盖；需要登录的视频改回 chrome 并关掉 Chrome 再下）
+    if (!saved.cookiesDefaultNone) {
+      if (saved.cookiesBrowser === 'chrome') settings.cookiesBrowser = '';
+      settings.cookiesDefaultNone = true;
+      migrated = true;
+    }
+    if (migrated) saveSettings();
   } catch {
     settings = importLegacyConfig() || defaultSettings();
     saveSettings();
@@ -254,11 +264,27 @@ function toRows(obj, sourceUrl) {
   });
 }
 
+// Cookies 策略（v5.0.6）：解析/下载都先无 Cookies，公开视频根本不用读浏览器；
+// 只有错误像需要登录/年龄限制时才带 Cookies。Chrome 开着会锁 Cookie 库
+// （新版还有 App-Bound 加密），yt-dlp 报 Could not copy Chrome cookie database，
+// 这时自动降级无 Cookies，不判失败、不原样重试。
+const isCookieDbError = (e) => /Could not copy.*cookie|cookie database|Failed to decrypt.*cookie|database is locked/i.test(String(e || ''));
+const needsLoginError = (e) => /Sign in to confirm|age-restricted|age restricted|login required|Login required|Private video|private account|This video is private|members-only|Join this channel|requires authentication|Please log in/i.test(String(e || ''));
+let cookieHintLogged = false;
+function logCookieHint() {
+  if (cookieHintLogged) return;
+  cookieHintLogged = true;
+  const b = settings.cookiesBrowser || 'chrome';
+  const name = b.charAt(0).toUpperCase() + b.slice(1);
+  log(`${name} 开着读不到登录状态，已自动不用 Cookies 下载；需要登录的视频请关掉 ${name} 再试`);
+}
+
 function friendlyError(errText) {
   const e = String(errText || '');
   if (/LANGCHI_TIMEOUT/.test(e)) return '解析超时（网络不通或被限流），确认代理/TUN 开着，等自动重试';
   if (/LANGCHI_STALL/.test(e)) return '下载卡死（长时间没进度），已自动重试';
-  if (/cookies|Could not copy|Failed to decrypt|database is locked/i.test(e)) return '读取浏览器 Cookies 失败（Chrome 开着锁文件时常见），关掉 Chrome 再试，或设置里 Cookies 改「不用」';
+  if (isCookieDbError(e)) return '读不到 Chrome 登录状态（Chrome 开着锁 Cookie 库）；这个视频需要登录，请关掉 Chrome 再试';
+  if (/cookies/i.test(e)) return '读取浏览器 Cookies 失败，关掉浏览器再试，或设置里 Cookies 改「不用」';
   if (/Unsupported URL/.test(e)) return '这个链接不支持，换个视频链接试试';
   if (/Private video|private account|This video is private/.test(e)) return '这是私密视频/账号，需要登录 Cookies 才能下（设置里选浏览器）';
   if (/Sign in to confirm|age-restricted|age restricted|login required|Login required/.test(e)) return '平台要求登录验证，设置里选 Cookies 浏览器再试';
@@ -329,24 +355,57 @@ async function extractOne(url, args, timeoutMs, registerJob = true) {
 }
 const isCancelled = (url) => !!(extractJobs.get(url) || {}).cancelled;
 
-// 先快速+无 cookies；失败带 cookies；再失败回退默认 client+cookies（年龄/登录类）。
+// 先无 Cookies；错误像需要登录才带 Cookies；Cookie 库读不到自动降级无 Cookies。
 // 全部尝试共用 60 秒总预算：某次尝试超时就直接判失败（网络问题再试也一样挂），
 // 交给自动重试（默认 60 秒间隔）稍后再来，不再无限等。
 async function extractWithFallback(url, baseArgs, fast) {
-  const attempts = [];
-  attempts.push([...baseArgs, ...(fast ? FAST_ARGS : []), ...commonArgs(false), url]);
-  if (settings.cookiesBrowser) {
-    attempts.push([...baseArgs, ...(fast ? FAST_ARGS : []), ...commonArgs(true), url]);
-    if (fast) attempts.push([...baseArgs, ...commonArgs(true), url]);
-  }
   const deadline = Date.now() + EXTRACT_TIMEOUT_MS;
+  const tried = new Set();
   let r = { parsed: null, err: '' };
-  for (const args of attempts) {
+  async function run(withCookies, useFast) {
+    const key = `${withCookies}|${useFast}`;
+    if (tried.has(key)) return null;
+    tried.add(key);
     if (isCancelled(url)) return { parsed: null, err: '', cancelled: true };
     const remain = deadline - Date.now();
-    if (remain < 5000) break;
-    r = await extractOne(url, args, remain);
-    if (r.parsed || r.timedOut) return r;
+    if (remain < 5000) return null;
+    const args = [...baseArgs, ...(useFast ? FAST_ARGS : []), ...commonArgs(withCookies), url];
+    return extractOne(url, args, remain);
+  }
+  const done = (x) => x && (x.parsed || x.timedOut || x.cancelled);
+  // 1) 先无 Cookies（快速 client）
+  r = await run(false, fast) || r;
+  if (done(r)) return r;
+  // 2) 像需要登录才带 Cookies；读不到 Cookie 库就降级无 Cookies（默认 client 再试）
+  if (needsLoginError(r.err) && settings.cookiesBrowser) {
+    const rc = await run(true, fast);
+    if (done(rc)) return rc;
+    if (rc && isCookieDbError(rc.err)) {
+      logCookieHint();
+      if (fast) {
+        const rd = await run(false, false);
+        if (done(rd)) return rd;
+      }
+      return { parsed: null, err: `${r.err}\n${rc.err}`, cookieBlocked: true };
+    }
+    if (rc) r = rc;
+  }
+  // 3) 快速 client 不行换默认 client，仍先无 Cookies
+  if (fast) {
+    const rd = await run(false, false);
+    if (done(rd)) return rd;
+    if (rd) {
+      r = rd;
+      if (needsLoginError(rd.err) && settings.cookiesBrowser) {
+        const rc = await run(true, false);
+        if (done(rc)) return rc;
+        if (rc && isCookieDbError(rc.err)) {
+          logCookieHint();
+          return { parsed: null, err: `${rd.err}\n${rc.err}`, cookieBlocked: true };
+        }
+        if (rc) r = rc;
+      }
+    }
   }
   return r;
 }
@@ -373,8 +432,9 @@ async function prefetchInfo(url) {
     const base = ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
     // 不登记 extractJobs：预取是后台活，不能顶掉用户解析的进程句柄（取消会杀错）
     let r = await extractOne(url, [...base, ...commonArgs(false), url], EXTRACT_TIMEOUT_MS, false);
-    if (!r.parsed && !r.timedOut && settings.cookiesBrowser) {
+    if (!r.parsed && !r.timedOut && needsLoginError(r.err) && settings.cookiesBrowser) {
       r = await extractOne(url, [...base, ...commonArgs(true), url], EXTRACT_TIMEOUT_MS, false);
+      if (!r.parsed && isCookieDbError(r.err)) logCookieHint(); // 降级：预取放弃，下载时无 Cookies 正常解析
     }
     if (r.parsed) fs.writeFileSync(f, JSON.stringify(r.parsed), 'utf8');
   } catch { /* 预取失败不影响下载，下载时正常解析 */ }
@@ -409,7 +469,7 @@ async function extract(urls, limit, mode, force) {
       const base = mode === 'home'
         ? ['-J', '--flat-playlist', '--no-warnings', '--ignore-errors', '--playlist-end', String(limit), ...NET_ARGS]
         : ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
-      const { parsed, err, cancelled } = await extractWithFallback(url, base, mode !== 'home');
+      const { parsed, err, cancelled, cookieBlocked } = await extractWithFallback(url, base, mode !== 'home');
       done++;
       send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
       if (cancelled || isCancelled(url)) continue;
@@ -422,7 +482,8 @@ async function extract(urls, limit, mode, force) {
       } else {
         const fe = friendlyError(err);
         errors.push(fe);
-        send('extract:error', { sourceUrl: url, error: fe });
+        // Cookie 库被 Chrome 锁且视频需登录：原样自动重试只会再失败，不排重试
+        send('extract:error', { sourceUrl: url, error: fe, noRetry: !!cookieBlocked });
       }
     }
   }
@@ -460,7 +521,7 @@ async function enrichRows(rows) {
 }
 
 // ---------- download ----------
-function download(links, mode, limit) {
+function download(links, mode, limit, _opts = {}) {
   return new Promise(async (resolve) => {
     if (downloadProc) return resolve({ ok: false, error: '正在下载中' });
     if (!links.length) return resolve({ ok: false, error: '没有要下载的链接' });
@@ -492,8 +553,8 @@ function download(links, mode, limit) {
       '--extractor-retries', '2', '--ignore-errors',
       '--download-archive', archiveFile(),
       '--no-mtime', '--progress', '--newline',
-      // 有 info json 时先无 cookies（免解密等待），失败自动带 cookies 重试
-      ...commonArgs(!infoFile),
+      // 先无 Cookies 下载；错误像需要登录才带 Cookies（见 close 里的降级/升级链）
+      ...commonArgs(_opts.withCookies === true),
     ];
     if (mode === 'home') args.push('--playlist-end', String(limit || 50));
     if (infoFile) args.push('--load-info-json', infoFile);
@@ -536,12 +597,28 @@ function download(links, mode, limit) {
     downloadProc.on('close', async (code) => {
       downloadProc = null;
       if (dlWatchdog) { clearInterval(dlWatchdog); dlWatchdog = null; }
+      // Cookies 链：无 Cookies 失败且像需要登录 -> 带 Cookies 重试一次；
+      // 带 Cookies 读不到 Cookie 库 -> 降级无 Cookies，不判失败（公开视频直接能下）。
+      if (!stopped && !dlStalled && !dlSkipped && dlSawError && settings.cookiesBrowser) {
+        if (_opts.withCookies && isCookieDbError(dlLastError) && !_opts.cookieDowngraded) {
+          logCookieHint();
+          const r = await download(links, mode, limit,
+            { ..._opts, withCookies: false, cookieDowngraded: true, cookieBlocked: true });
+          return resolve(r);
+        }
+        if (!_opts.withCookies && !_opts.triedCookies && needsLoginError(dlLastError)) {
+          log('平台要求登录验证，带 Cookies 重试...');
+          const r = await download(links, mode, limit,
+            { ..._opts, withCookies: true, triedCookies: true });
+          return resolve(r);
+        }
+      }
       if (!stopped && !dlStalled && code !== 0 && infoFile && !download._retried) {
         // info json 过期/失效：删缓存，正常解析重试一次
         download._retried = true;
         try { fs.rmSync(infoFile, { force: true }); } catch { /* ignore */ }
         log('缓存解析失效，重新解析下载...');
-        const r = await download(links, mode, limit);
+        const r = await download(links, mode, limit, _opts);
         download._retried = false;
         return resolve(r);
       }
@@ -568,9 +645,16 @@ function download(links, mode, limit) {
       if (stopped) { status('已停止'); log('==== 已停止 ===='); }
       else if (failed) { status('下载失败'); log('==== 下载失败 ===='); }
       else { status(`完成。文件在 ${settings.outputDir}`); log('==== 完成 ===='); }
-      const error = failed ? friendlyError(dlLastError) : null;
+      // 已降级无 Cookies 仍因需登录+Cookie 库被锁失败：自动重试原样只会再失败
+      const cookieBlocked = failed && (isCookieDbError(dlLastError) ||
+        (_opts.cookieBlocked && needsLoginError(dlLastError)));
+      const error = failed
+        ? friendlyError(cookieBlocked ? 'Could not copy Chrome cookie database' : dlLastError)
+        : null;
+      const noRetry = cookieBlocked;
+      if (noRetry) logCookieHint();
       send('download:done', { stopped, fileInfo, error });
-      resolve(failed ? { ok: false, error } : { ok: true });
+      resolve(failed ? { ok: false, error, noRetry } : { ok: true });
     });
   });
 }

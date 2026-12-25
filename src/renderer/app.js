@@ -322,7 +322,9 @@ async function runQueue() {
       next.state = 'failed';
       next.failReason = r.error || '';
       if (r.error) writeLog('下载失败：' + r.error);
-      scheduleRetry(next, 'download');
+      // Cookie 库被锁这类失败原样重试没用（关掉 Chrome 后手动继续）
+      if (r.noRetry) writeLog('不自动重试：关掉 Chrome 后点继续即可');
+      else scheduleRetry(next, 'download');
     } else if (next.state === 'downloading') {
       next.state = 'done'; next.pct = 100;
       next.retryCount = 0;
@@ -444,7 +446,7 @@ async function init() {
   $('cmbQuality').value = settings.maxHeight || '1080';
   $('cmbFormat').value = settings.format || 'mp4';
   $('numFrag').value = settings.fragments || 4;
-  $('cmbCookies').value = settings.cookiesBrowser ?? 'chrome';
+  $('cmbCookies').value = settings.cookiesBrowser ?? '';
   $('txtProxy').value = settings.proxy || '';
   $('chkAutoUpdate').checked = settings.autoUpdate !== false;
   $('chkRetry').checked = settings.retryEnabled !== false;
@@ -590,13 +592,14 @@ async function init() {
     tasks = tasks.filter((t) => !(t.state === 'parsing' && t.url === sourceUrl));
     upsertTasks(rows, 'waiting');
   });
-  window.api.on('extract:error', ({ sourceUrl, error }) => {
+  window.api.on('extract:error', ({ sourceUrl, error, noRetry }) => {
     const t = tasks.find((x) => x.state === 'parsing' && x.url === sourceUrl);
     if (t) {
       // 解析失败同样自动重试（间隔/次数同设置）；关了重试或次数用完就留在失败状态
       t.failReason = error || '';
       if (error) writeLog('解析失败：' + error);
-      if (!scheduleRetry(t, 'parse')) t.state = 'failed';
+      if (noRetry) { t.state = 'failed'; writeLog('不自动重试：关掉 Chrome 后手动重新提取'); }
+      else if (!scheduleRetry(t, 'parse')) t.state = 'failed';
     }
     renderTasks();
   });
