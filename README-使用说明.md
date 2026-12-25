@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.6（Electron 版）
+# 浪驰下载器 v5.0.7（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.6.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.7.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + deno，约 150MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -45,17 +45,22 @@ v5 之后的新版本在软件内在线更新。
 ## v5.0.4
 - 失败自动重试间隔默认值改为 60 秒（一分钟）；老用户若还是旧默认 5 秒，升级后自动改成 60 秒，想改回在设置里调即可。
 
-## v5.0.6 解析卡死修复
+## v5.0.7 解析卡死修复
 - 解析加硬超时：单条解析 60 秒没结果自动杀掉，按失败走自动重试（间隔默认 60 秒），不再无限等。
 - yt-dlp 网络参数收紧（socket 超时、重试次数封顶），防内部无限重试。
 - 下载 90 秒没进度判定卡死，杀掉自动重试（断点续传）；合并阶段阈值放宽不误杀。
 - 解析中条目显示已用秒数，超时/失败显示人话原因（网络不通/被限流/需要登录/Cookies 读取失败）。
 - 先无 Cookies 解析、失败才带 Cookies（Chrome 开着锁文件也不会卡住整批）。
 
-## v5.0.6 Cookies 失败修复
+## v5.0.7 Cookies 失败修复
 
 - 修复 Chrome 开着锁 Cookie 库时下载直接失败（Could not copy Chrome cookie database）且重试一直失败。
 - 解析和下载都先无 Cookies；错误像需要登录/年龄限制时才带 Cookies；带 Cookies 读不到 Cookie 库自动降级无 Cookies 重试，不判失败。
 - 日志人话提示：Chrome 开着读不到登录状态，已自动不用 Cookies 下载；需要登录的视频请关掉 Chrome 再试。
 - 需登录且 Cookie 库被锁时不原样自动重试，关掉 Chrome 后手动继续/重新提取。
 - Cookies 默认值改「不用」：老用户当前是 chrome 的一次性迁移成不用并保存；需要登录的视频可改回 chrome 并关掉 Chrome 再下。
+
+## v5.0.7 重复链接处理
+- 同一批里重复链接自动去重，只留一条；同视频不同链接形式也算重复（youtu.be / watch / shorts、带 si 等跟踪参数、TikTok 同一视频）。
+- 已下载过的显示「已下载过，跳过」（在「已完成」页签），不是失败，不触发自动重试；提取时就会标出来。
+- 提取到已在列表中的条目不重复添加，日志会提示重复条数。

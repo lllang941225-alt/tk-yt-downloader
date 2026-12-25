@@ -253,6 +253,7 @@ function toRows(obj, sourceUrl) {
       author: it.uploader || it.channel || it.uploader_id || '-',
       duration: typeof it.duration === 'number' ? it.duration : null,
       platform: platformName(it.extractor, url),
+      extractorKey: String(it.extractor_key || it.extractor || '').toLowerCase(),
       url, thumb,
       id: String(it.id || ''),
       views: typeof it.view_count === 'number' ? it.view_count : null,
@@ -440,13 +441,67 @@ async function prefetchInfo(url) {
   } catch { /* 预取失败不影响下载，下载时正常解析 */ }
 }
 
+// 重复链接判定（v5.0.7）：同视频不同链接形式算同一条（youtu.be/watch/shorts/si 参数等）。
+function urlKey(u) {
+  try {
+    const x = new URL(u);
+    const host = x.hostname.replace(/^(www\.|m\.)/, '');
+    if (host === 'youtu.be') return 'youtube:' + x.pathname.split('/')[1];
+    if (host.endsWith('youtube.com')) {
+      const v = x.searchParams.get('v');
+      if (v) return 'youtube:' + v;
+      const m = x.pathname.match(/^\/(shorts|live|embed|v)\/([^/?#]+)/);
+      if (m) return 'youtube:' + m[2];
+    }
+    const tm = x.pathname.match(/\/video\/(\d+)/);
+    if (host.endsWith('tiktok.com') && tm) return 'tiktok:' + tm[1];
+    for (const k of ['si', 'feature', 'igsh', 'igshid', 'fbclid', 'gclid']) x.searchParams.delete(k);
+    for (const k of [...x.searchParams.keys()]) if (k.startsWith('utm_')) x.searchParams.delete(k);
+    x.hash = '';
+    return x.toString().replace(/\/$/, '');
+  } catch { return u; }
+}
+function dedupeUrls(urls) {
+  const seen = new Set(); const out = [];
+  for (const u of urls) {
+    const k = urlKey(u);
+    if (seen.has(k)) continue;
+    seen.add(k); out.push(u);
+  }
+  return out;
+}
+function dedupeRows(rows) {
+  const seen = new Set(); const out = [];
+  for (const r of rows) {
+    const k = r.id && r.platform ? `${r.platform}:${r.id}`.toLowerCase() : urlKey(r.url);
+    if (seen.has(k)) continue;
+    seen.add(k); out.push(r);
+  }
+  return out;
+}
+// 已下载记录（download-archive，每行「<extractor> <id>」）：提取时就标已下载过，
+// 界面显示「已下载过，跳过」，不是失败、不触发自动重试。
+function markAlreadyDownloaded(rows) {
+  let lines = [];
+  try { lines = fs.readFileSync(archiveFile(), 'utf8').split(/\r?\n/); } catch { return rows; }
+  const set = new Set(lines.map((l) => l.trim().toLowerCase()).filter(Boolean));
+  if (!set.size) return rows;
+  for (const r of rows) {
+    if (!r.id) continue;
+    const id = String(r.id).toLowerCase();
+    r.alreadyDownloaded = [...set].some((l) => l === id || l.endsWith(' ' + id));
+  }
+  return rows;
+}
+
 async function extract(urls, limit, mode, force) {
   await ensureEngine();
+  urls = dedupeUrls(urls); // 同一批重复链接自动去重，只留一条
   const key = `${mode}|${limit}|${urls.join('\n')}`;
   const hit = extractCache.get(key);
   // force=自动重试时绕过缓存，真去重新解析（不然重试只会秒回同样的失败）
   if (!force && hit && Date.now() - hit.at < 10 * 60 * 1000) {
-    return { rows: hit.rows, errors: hit.errors, cached: true };
+    return { rows: markAlreadyDownloaded(dedupeRows(hit.rows)), errors: hit.errors, cached: true };
   }
   for (const u of urls) extractJobs.set(u, { cancelled: false });
   const rows = []; const errors = [];
@@ -474,7 +529,7 @@ async function extract(urls, limit, mode, force) {
       send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
       if (cancelled || isCancelled(url)) continue;
       if (parsed) {
-        const r = cleanFastRows(toRows(parsed, url));
+        const r = markAlreadyDownloaded(dedupeRows(cleanFastRows(toRows(parsed, url))));
         rows.push(...r);
         urlCache.set(ukey, { rows: r, at: Date.now() });
         send('extract:row', { sourceUrl: url, rows: r }); // 先出一条显示一条
@@ -488,9 +543,10 @@ async function extract(urls, limit, mode, force) {
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, urls.length) }, worker));
-  extractCache.set(key, { rows, errors, at: Date.now() });
-  if (mode === 'home') enrichRows(rows);
-  return { rows, errors };
+  const uniqRows = markAlreadyDownloaded(dedupeRows(rows));
+  extractCache.set(key, { rows: uniqRows, errors, at: Date.now() });
+  if (mode === 'home') enrichRows(uniqRows);
+  return { rows: uniqRows, errors };
 }
 
 async function enrichRows(rows) {
@@ -524,6 +580,7 @@ async function enrichRows(rows) {
 function download(links, mode, limit, _opts = {}) {
   return new Promise(async (resolve) => {
     if (downloadProc) return resolve({ ok: false, error: '正在下载中' });
+    links = dedupeUrls(links);
     if (!links.length) return resolve({ ok: false, error: '没有要下载的链接' });
     let p;
     try { p = await ensureEngine(); } catch (e) {
@@ -643,6 +700,7 @@ function download(links, mode, limit, _opts = {}) {
       const failed = !stopped && !dlSkipped &&
         (code !== 0 || (dlSawError && !fileInfo));
       if (stopped) { status('已停止'); log('==== 已停止 ===='); }
+      else if (dlSkipped) { status('已下载过，跳过'); log('==== 已下载过，跳过 ===='); }
       else if (failed) { status('下载失败'); log('==== 下载失败 ===='); }
       else { status(`完成。文件在 ${settings.outputDir}`); log('==== 完成 ===='); }
       // 已降级无 Cookies 仍因需登录+Cookie 库被锁失败：自动重试原样只会再失败
@@ -654,7 +712,7 @@ function download(links, mode, limit, _opts = {}) {
       const noRetry = cookieBlocked;
       if (noRetry) logCookieHint();
       send('download:done', { stopped, fileInfo, error });
-      resolve(failed ? { ok: false, error, noRetry } : { ok: true });
+      resolve(failed ? { ok: false, error, noRetry } : { ok: true, skipped: dlSkipped });
     });
   });
 }
@@ -678,7 +736,9 @@ function handleDlLine(line) {
     send('download:progress', { pct: m[1], speed: m[3], eta: m[4] });
     return;
   }
-  if (/has already been downloaded/.test(line)) { dlSkipped = true; send('download:skipped'); log(line); return; }
+  if (/has already been downloaded|already been recorded in the archive/.test(line)) {
+    dlSkipped = true; send('download:skipped'); log('已下载过，跳过：' + line); return;
+  }
   if (/ERROR/.test(line)) {
     dlSawError = true; dlLastError = line;
     send('download:error-line', line); log(line); return;

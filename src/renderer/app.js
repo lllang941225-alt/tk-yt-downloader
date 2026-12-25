@@ -18,10 +18,47 @@ let pauseRequested = false;
 let deleteRequested = false;
 let lastClipboard = '';
 
+// 重复链接判定（v5.0.7）：同视频不同链接形式算同一条——
+// youtu.be / youtube.com/watch / shorts / live、带 si 等跟踪参数、TikTok /video/<id>。
+function urlKey(u) {
+  try {
+    const x = new URL(u);
+    const host = x.hostname.replace(/^(www\.|m\.)/, '');
+    if (host === 'youtu.be') return 'youtube:' + x.pathname.split('/')[1];
+    if (host.endsWith('youtube.com')) {
+      const v = x.searchParams.get('v');
+      if (v) return 'youtube:' + v;
+      const m = x.pathname.match(/^\/(shorts|live|embed|v)\/([^/?#]+)/);
+      if (m) return 'youtube:' + m[2];
+    }
+    const tm = x.pathname.match(/\/video\/(\d+)/);
+    if (host.endsWith('tiktok.com') && tm) return 'tiktok:' + tm[1];
+    for (const k of ['si', 'feature', 'igsh', 'igshid', 'fbclid', 'gclid']) x.searchParams.delete(k);
+    for (const k of [...x.searchParams.keys()]) if (k.startsWith('utm_')) x.searchParams.delete(k);
+    x.hash = '';
+    return x.toString().replace(/\/$/, '');
+  } catch { return u; }
+}
+function taskKey(t) {
+  return t.id && t.platform ? `${t.platform}:${t.id}`.toLowerCase() : urlKey(t.url);
+}
+function findTask(row) {
+  const k = taskKey(row); const uk = urlKey(row.url);
+  return tasks.find((t) => t.url === row.url || taskKey(t) === k || urlKey(t.url) === uk);
+}
+function dedupeUrls(urls) {
+  const seen = new Set(); const out = []; let dup = 0;
+  for (const u of urls) {
+    const k = urlKey(u);
+    if (seen.has(k)) { dup++; continue; }
+    seen.add(k); out.push(u);
+  }
+  return { urls: out, dup };
+}
 function extractUrls(text) {
   if (!text) return [];
   const found = text.match(/https?:\/\/[^\s"'<>。；，、）】]+/g) || [];
-  return [...new Set(found.map((u) => u.replace(/[.,)\]};]+$/, '')))];
+  return dedupeUrls(found.map((u) => u.replace(/[.,)\]};]+$/, ''))).urls;
 }
 function fmtDuration(s) {
   if (s == null || s <= 0) return '-';
@@ -100,7 +137,7 @@ function setMode(m) {
 }
 
 const STATE_TEXT = { parsing: '解析中', waiting: '待下载', downloading: '下载中',
-  paused: '已暂停', done: '已完成', failed: '失败', skipped: '已下过' };
+  paused: '已暂停', done: '已完成', failed: '失败', skipped: '已下载过，跳过' };
 
 // ---- 失败自动重试（下载+解析，间隔/次数走设置；暂停/取消/删除不重试）----
 function retryCfg() {
@@ -287,19 +324,37 @@ function persistDone() {
 function restoreDone() {
   try {
     const done = JSON.parse(localStorage.getItem('langchi-done') || '[]');
-    for (const t of done) if (!tasks.some((x) => x.url === t.url)) tasks.push(t);
+    for (const t of done) if (!findTask(t)) tasks.push(t);
   } catch { /* ignore */ }
 }
-function upsertTasks(rows, state) {
+// 已存在条目不重复添加（按视频 ID/规范链接判定）；已下载过的直接标「已下载过，跳过」。
+function upsertTasks(rows, state, opts = {}) {
+  let added = 0; let existing = 0; let skipped = 0;
+  const seen = new Set();
   for (const r of rows) {
-    const old = tasks.find((t) => t.url === r.url);
+    const k = taskKey(r);
+    if (seen.has(k)) { existing++; continue; }
+    seen.add(k);
+    const old = findTask(r);
+    const want = r.alreadyDownloaded && state === 'waiting' ? 'skipped' : state;
     if (old) {
+      existing++;
       if (state !== 'failed') clearRetryTimer(old);
-      Object.assign(old, r, { state: old.state === 'done' ? 'done' : state });
+      const keep = (old.state === 'done' || old.state === 'skipped') ? old.state : want;
+      Object.assign(old, r, { state: keep });
+      if (keep === 'skipped' && want === 'skipped') skipped++;
+    } else {
+      tasks.push({ ...r, state: want, pct: want === 'skipped' ? 100 : 0, checked: true });
+      added++;
+      if (want === 'skipped') skipped++;
     }
-    else tasks.push({ ...r, state, pct: 0, checked: true });
   }
+  if (opts.notify && existing) {
+    writeLog(`重复条目 ${existing} 条已在列表中，未重复添加`);
+  }
+  if (skipped && (added || opts.notify)) writeLog(`已下载过，跳过 ${skipped} 条（在「已完成」页签，不重复下载）`);
   renderTasks();
+  return { added, existing, skipped };
 }
 async function runQueue() {
   if (queueRunning) return;
@@ -318,7 +373,11 @@ async function runQueue() {
     const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link', Number($('numLimit').value) || 50);
     if (deleteRequested) { /* 已删除，不回写状态、不重试 */ }
     else if (pauseRequested) next.state = 'paused'; // 手动暂停不重试
-    else if (!r.ok) {
+    else if (r.skipped) {
+      // 已下载过：显示跳过，不是失败，不触发自动重试
+      next.state = 'skipped'; next.pct = 100; next.retryCount = 0;
+      writeLog('已下载过，跳过：' + next.title);
+    } else if (!r.ok) {
       next.state = 'failed';
       next.failReason = r.error || '';
       if (r.error) writeLog('下载失败：' + r.error);
@@ -348,8 +407,25 @@ function pauseTask(t) {
 }
 
 async function doExtract(urlsArg, opts) {
-  const urls = urlsArg || extractUrls($('txtLinks').value);
+  let urls = urlsArg || extractUrls($('txtLinks').value);
   if (!urls.length) { alert('先把视频链接贴进上面的框里，一行一条。'); return; }
+  const dd = dedupeUrls(urls);
+  if (dd.dup) writeLog(`重复链接 ${dd.dup} 条，已自动去重，只留一条`);
+  urls = dd.urls;
+  if (mode === 'link') {
+    // 已在列表中的不重复提取/添加（失败的除外，允许重新提取）
+    const fresh = urls.filter((u) => {
+      const t = findTask({ url: u });
+      return !t || t.state === 'failed';
+    });
+    const dupN = urls.length - fresh.length;
+    if (dupN) {
+      writeLog(`重复链接 ${dupN} 条已在列表中，未重复添加（已下载过的在「已完成」页签）`);
+      setStatus(`${dupN} 条已在列表中，未重复添加`);
+    }
+    urls = fresh;
+    if (!urls.length) { renderTasks(); return; }
+  }
   await save(collectSettings());
   upsertTasks(urls.map((u) => ({ url: u, title: u, author: '-', platform: '',
     duration: null, views: null, uploadDate: '', thumb: '', parseStartedAt: Date.now() })), 'parsing');
@@ -385,7 +461,7 @@ async function doExtract(urlsArg, opts) {
     if (t) t.retryCount = 0;
   }
   tasks = tasks.filter((t) => t.state !== 'parsing');
-  upsertTasks(r.rows, 'waiting');
+  upsertTasks(r.rows, 'waiting', { notify: !!r.cached });
   (r.errors || []).forEach((e) => writeLog('提取失败：' + e));
   if (r.rows.length) {
     setStatus(`提取到 ${r.rows.length} 条${r.cached ? '（缓存）' : ''}，勾选后点「下载选中」${mode === 'home' ? '，浏览量/时间后台补齐中' : ''}`);
@@ -404,6 +480,11 @@ async function pasteUrl() {
   if (!urls.length) { alert('剪贴板里没有链接，先复制视频链接再点。'); return; }
   const box = $('txtLinks');
   const cur = box.value;
+  const inBox = new Set(extractUrls(cur).map(urlKey));
+  const fresh = urls.filter((u) => !inBox.has(urlKey(u)));
+  if (!fresh.length) { writeLog('剪贴板链接已在输入框里，未重复添加'); return; }
+  if (fresh.length < urls.length) writeLog(`重复链接 ${urls.length - fresh.length} 条，未重复添加`);
+  urls.length = 0; urls.push(...fresh);
   // 填进输入框并自动换行，光标落到新行，可连续粘贴
   box.value = (cur && !cur.endsWith('\n') ? cur + '\n' : cur) + urls.join('\n') + '\n';
   box.focus();
@@ -421,7 +502,7 @@ function setClipboardWatch(on) {
     const text = await window.api.readClipboard();
     if (!text || text === lastClipboard) return;
     lastClipboard = text;
-    const urls = extractUrls(text).filter((u) => !tasks.some((t) => t.url === u));
+    const urls = extractUrls(text).filter((u) => !findTask({ url: u }));
     if (urls.length) {
       writeLog('剪贴板发现新链接，自动添加：' + urls.join(' '));
       doExtract(urls);
@@ -504,7 +585,14 @@ async function init() {
     const urls = extractUrls($('txtLinks').value);
     if (!urls.length) { alert('先把视频链接贴进上面的框里，一行一条。'); return; }
     await save(collectSettings());
-    upsertTasks(urls.map((u) => ({ url: u, title: u, author: '-', platform: '', fromHome: mode === 'home',
+    const fresh = mode === 'link'
+      ? urls.filter((u) => { const t = findTask({ url: u }); return !t || t.state === 'failed'; })
+      : urls;
+    if (fresh.length < urls.length) {
+      writeLog(`重复链接 ${urls.length - fresh.length} 条已在列表中，未重复添加（已下载过的在「已完成」页签）`);
+    }
+    if (!fresh.length) { renderTasks(); return; }
+    upsertTasks(fresh.map((u) => ({ url: u, title: u, author: '-', platform: '', fromHome: mode === 'home',
       duration: null, views: null, uploadDate: '', thumb: '' })), 'waiting');
     runQueue();
   });
@@ -590,7 +678,7 @@ async function init() {
   window.api.on('extract:row', ({ sourceUrl, rows }) => {
     // 先出一条显示一条：去掉该链接的解析占位，换上真实条目
     tasks = tasks.filter((t) => !(t.state === 'parsing' && t.url === sourceUrl));
-    upsertTasks(rows, 'waiting');
+    upsertTasks(rows, 'waiting', { notify: mode === 'home' });
   });
   window.api.on('extract:error', ({ sourceUrl, error, noRetry }) => {
     const t = tasks.find((x) => x.state === 'parsing' && x.url === sourceUrl);
