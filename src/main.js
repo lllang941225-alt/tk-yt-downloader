@@ -18,6 +18,8 @@ let downloadProc = null;
 let lastDestination = null;
 let dlSawError = false;
 let dlSkipped = false;
+let dlStartedAt = 0;
+let dlCompleted = false;
 let dlLastError = '';
 let dlLastActivity = 0; // 最近一次 yt-dlp 输出时间（卡死看门狗）
 let dlMerging = false; // 合并/后处理阶段输出少，卡死阈值放宽
@@ -809,7 +811,8 @@ function download(links, mode, limit, _opts = {}) {
       '--continue', // 断点续传：失败重试复用 .part 进度文件，不从头下
       '--socket-timeout', '30', '--retries', '3', '--fragment-retries', '5',
       '--extractor-retries', '2', '--ignore-errors',
-      '--download-archive', archiveFile(),
+      // 重新下载时绕过已下载记录并覆盖旧文件，否则 yt-dlp 直接跳过
+      ...(_opts.forceRedownload ? ['--force-overwrites'] : ['--download-archive', archiveFile()]),
       '--no-mtime', '--progress', '--newline',
       // 先无 Cookies 下载；错误像需要登录才带 Cookies（见 close 里的降级/升级链）
       ...commonArgs(_opts.withCookies === true || !!_opts.useSourceCookies, _opts),
@@ -820,7 +823,7 @@ function download(links, mode, limit, _opts = {}) {
     log(`==== 开始下载 ${links.length} 条 ====`);
     status('下载中...');
     stopped = false;
-    dlSawError = false; dlSkipped = false; dlLastError = '';
+    dlSawError = false; dlSkipped = false; dlLastError = ''; dlStartedAt = Date.now(); dlCompleted = false;
     dlStalled = false; dlMerging = false; dlLastActivity = Date.now();
     downloadProc = spawn(p.ytDlp, args, { windowsHide: true });
     // 卡死看门狗：90 秒没有任何输出（速度为 0/连接挂住）判定卡死，杀掉走自动重试；
@@ -890,18 +893,23 @@ function download(links, mode, limit, _opts = {}) {
             f.replace(/\.[^.]+$/, '') === base && !f.endsWith('.part'));
           if (hit) {
             const full = path.join(dir, hit);
-            fileInfo = { path: full, size: fs.statSync(full).size,
-                         ext: path.extname(hit).slice(1).toUpperCase() };
+            const st = fs.statSync(full);
+            // 只认本次下载期间写出的文件；同名旧文件不能当成功证据（失败误标已完成）
+            if (st.mtimeMs >= dlStartedAt - 2000 && st.size > 0) {
+              fileInfo = { path: full, size: st.size,
+                           ext: path.extname(hit).slice(1).toUpperCase() };
+            }
           }
         } catch { /* ignore */ }
       }
       lastDestination = null;
       // 失败判定：退出码非 0，或出现 ERROR 且没下到文件（已下过跳过不算失败）。
       // 手动停止（暂停/删除）不算失败，不触发自动重试。
-      const failed = !stopped && !dlSkipped &&
-        (code !== 0 || (dlSawError && !fileInfo));
+      const cleanSkip = dlSkipped && !dlSawError && code === 0;
+      const failed = !stopped && !cleanSkip &&
+        (code !== 0 || (dlSawError && !dlCompleted) || (!fileInfo && !dlCompleted));
       if (stopped) { status('已停止'); log('==== 已停止 ===='); }
-      else if (dlSkipped) { status('已下载过，跳过'); log('==== 已下载过，跳过 ===='); }
+      else if (cleanSkip) { status('已下载过，跳过'); log('==== 已下载过，跳过 ===='); }
       else if (failed) { status('下载失败'); log('==== 下载失败 ===='); }
       else { status(`完成。文件在 ${settings.outputDir}`); log('==== 完成 ===='); }
       // 已降级无 Cookies 仍因需登录+Cookie 库被锁失败：自动重试原样只会再失败
@@ -913,7 +921,7 @@ function download(links, mode, limit, _opts = {}) {
       const noRetry = cookieBlocked;
       if (noRetry) logCookieHint();
       send('download:done', { stopped, fileInfo, error });
-      resolve(failed ? { ok: false, error, noRetry } : { ok: true, skipped: dlSkipped });
+      resolve(failed ? { ok: false, error, noRetry } : { ok: true, skipped: cleanSkip });
     });
   });
 }
@@ -940,8 +948,11 @@ function handleDlLine(line) {
   if (/has already been downloaded|already been recorded in the archive/.test(line)) {
     dlSkipped = true; send('download:skipped'); log('已下载过，跳过：' + line); return;
   }
+  if (/\[download\]\s+100%|Merging formats into/.test(line)) {
+    dlCompleted = true; dlSawError = false; // 内部重试救回来了，不算失败
+  }
   if (/ERROR/.test(line)) {
-    dlSawError = true; dlLastError = line;
+    dlSawError = true; dlLastError = line; dlSkipped = false; // 跳过后又报错不算跳过
     send('download:error-line', line); log(line); return;
   }
   log(line);
@@ -1146,6 +1157,7 @@ function openSourceAndRetry(url) {
 ipcMain.handle('task:menu', (_e, url) => {
   const menu = Menu.buildFromTemplate([
     { label: '打开源网页并重试', click: () => openSourceAndRetry(url) },
+    { label: '重新下载', click: () => send('task:redownload', url) },
     { label: '在浏览器打开', click: () => {
         if (/^https?:\/\//i.test(String(url || ''))) shell.openExternal(url);
       } },

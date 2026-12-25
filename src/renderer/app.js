@@ -46,6 +46,50 @@ function findTask(row) {
   const k = taskKey(row); const uk = urlKey(row.url);
   return tasks.find((t) => t.url === row.url || taskKey(t) === k || urlKey(t.url) === uk);
 }
+// 把链接分成：新链接 / 已在下载中列表 / 已在已完成页签（done/skipped）。
+// 修复 v5.0.9 bug：已完成条目在「下载中」页签看不见，却只报「已在列表中」，
+// 用户以为没添加。现在说清在哪，并自动切到对应页签让条目露出来。
+function partitionExisting(urls) {
+  const fresh = []; const activeDup = []; const doneDup = [];
+  for (const u of urls) {
+    const t = findTask({ url: u });
+    if (!t || t.state === 'failed') fresh.push(u);
+    else if (t.state === 'done' || t.state === 'skipped') doneDup.push(t);
+    else activeDup.push(t);
+  }
+  return { fresh, activeDup, doneDup };
+}
+let highlightUrls = new Set();
+function reportDuplicates(activeDup, doneDup, hasFresh) {
+  if (activeDup.length) {
+    writeLog(`重复链接 ${activeDup.length} 条已在「下载中」列表里，未重复添加`);
+  }
+  if (doneDup.length) {
+    // 用户定：重复的可以下载。已下载过的不拦截，重新添加进下载中列表重下。
+    writeLog(`重复链接 ${doneDup.length} 条已下载过，按要求重新添加下载（绕过已下载记录）`);
+  }
+  if (!hasFresh && activeDup.length && !doneDup.length) {
+    tab = 'active';
+    $('txtSearch').value = '';
+    highlightUrls = new Set(activeDup.map((t) => t.url));
+    setStatus(`${activeDup.length} 条已在「下载中」列表里，未重复添加`);
+    renderTasks();
+    setTimeout(() => { highlightUrls.clear(); renderTasks(); }, 3000);
+  }
+}
+// 已完成条目重新添加：移回下载中、绕过 archive 真重下（不新建同 URL 双条目，
+// 免得勾选/删除/进度按 URL 找条目时串台）。
+function readdDoneTasks(doneDup) {
+  for (const t of doneDup) {
+    clearRetryTimer(t);
+    t.retryCount = 0;
+    t.forceRedownload = true;
+    t.pct = 0;
+    t.state = 'parsing';
+    t.parseStartedAt = Date.now();
+  }
+  if (doneDup.length) { tab = 'active'; $('txtSearch').value = ''; }
+}
 function dedupeUrls(urls) {
   const seen = new Set(); const out = []; let dup = 0;
   for (const u of urls) {
@@ -254,8 +298,10 @@ function renderTasks() {
             ? `<button class="icon-btn" data-act="pause" data-url="${esc(t.url)}" title="暂停">⏸</button>${del}`
             : (t.state === 'paused' || t.state === 'failed')
               ? `<button class="icon-btn" data-act="resume" data-url="${esc(t.url)}" title="继续">▶</button>${del}`
-              : t.state === 'waiting' ? del : '';
-      return `<div class="item" data-item-url="${esc(t.url)}">
+              : t.state === 'waiting' ? del
+              : (t.state === 'done' || t.state === 'skipped')
+                ? `<button class="icon-btn" data-act="redownload" data-url="${esc(t.url)}" title="重新下载（绕过已下载记录）">↻ 重新下载</button>${del}` : '';
+      return `<div class="item${highlightUrls.has(t.url) ? ' highlight' : ''}" data-item-url="${esc(t.url)}">
         <input type="checkbox" data-check="${esc(t.url)}" ${t.checked !== false ? 'checked' : ''}>
         ${t.thumb ? `<img class="thumb" src="${esc(t.thumb)}" loading="lazy" onerror="this.style.visibility='hidden'">` : '<div class="thumb" style="width:84px;height:48px"></div>'}
         <div class="meta">
@@ -296,6 +342,8 @@ function renderTasks() {
           renderTasks();
         } else if (b.dataset.act === 'delete') {
           deleteTask(t);
+        } else if (b.dataset.act === 'redownload') {
+          redownloadTask(t);
         } else { // 手动继续：重试次数清零重新算
           clearRetryTimer(t);
           t.retryCount = 0;
@@ -305,7 +353,18 @@ function renderTasks() {
       });
     });
   }
+  const hl = box.querySelector('.item.highlight');
+  if (hl) hl.scrollIntoView({ block: 'center' });
   updateSelBtn();
+}
+function redownloadTask(t) {
+  clearRetryTimer(t);
+  t.retryCount = 0;
+  t.forceRedownload = true; // 主进程绕过 download-archive 真重下
+  t.state = 'waiting'; t.pct = 0;
+  tab = 'active'; $('txtSearch').value = '';
+  writeLog('重新下载：' + t.title);
+  renderTasks(); runQueue();
 }
 function deleteTask(t) {
   clearRetryTimer(t); // 删除的不重试
@@ -346,7 +405,7 @@ function upsertTasks(rows, state, opts = {}) {
     if (seen.has(k)) { existing++; continue; }
     seen.add(k);
     const old = findTask(r);
-    const want = r.alreadyDownloaded && state === 'waiting' ? 'skipped' : state;
+    const want = r.alreadyDownloaded && state === 'waiting' && !(old && old.forceRedownload) ? 'skipped' : state;
     if (old) {
       existing++;
       if (state !== 'failed') clearRetryTimer(old);
@@ -381,7 +440,9 @@ async function runQueue() {
     next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
     renderTasks();
     const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link',
-      Number($('numLimit').value) || 50, { useSourceCookies: !!next.useSourceCookies });
+      Number($('numLimit').value) || 50,
+      { useSourceCookies: !!next.useSourceCookies, forceRedownload: !!next.forceRedownload });
+    next.forceRedownload = false;
     if (deleteRequested) { /* 已删除，不回写状态、不重试 */ }
     else if (pauseRequested) next.state = 'paused'; // 手动暂停不重试
     else if (r.skipped) {
@@ -424,18 +485,14 @@ async function doExtract(urlsArg, opts) {
   if (dd.dup) writeLog(`重复链接 ${dd.dup} 条，已自动去重，只留一条`);
   urls = dd.urls;
   if (mode === 'link') {
-    // 已在列表中的不重复提取/添加（失败的除外，允许重新提取）
-    const fresh = urls.filter((u) => {
-      const t = findTask({ url: u });
-      return !t || t.state === 'failed';
-    });
-    const dupN = urls.length - fresh.length;
-    if (dupN) {
-      writeLog(`重复链接 ${dupN} 条已在列表中，未重复添加（已下载过的在「已完成」页签）`);
-      setStatus(`${dupN} 条已在列表中，未重复添加`);
-    }
-    urls = fresh;
+    // 已在列表中的不重复提取/添加（失败的除外，允许重新提取）；
+    // 在已完成页签的要切过去给用户看，别只报一句「已在列表中」
+    const part = partitionExisting(urls);
+    reportDuplicates(part.activeDup, part.doneDup, part.fresh.length + part.doneDup.length > 0);
+    readdDoneTasks(part.doneDup);
+    urls = [...part.fresh, ...part.doneDup.map((t) => t.url)];
     if (!urls.length) { renderTasks(); return; }
+    if (part.doneDup.length) setStatus(`${part.doneDup.length} 条已下载过，重新添加下载中...`);
   }
   await save(collectSettings());
   upsertTasks(urls.map((u) => ({ url: u, title: u, author: '-', platform: '',
@@ -599,13 +656,18 @@ async function init() {
     const urls = extractUrls($('txtLinks').value);
     if (!urls.length) { alert('先把视频链接贴进上面的框里，一行一条。'); return; }
     await save(collectSettings());
-    const fresh = mode === 'link'
-      ? urls.filter((u) => { const t = findTask({ url: u }); return !t || t.state === 'failed'; })
-      : urls;
-    if (fresh.length < urls.length) {
-      writeLog(`重复链接 ${urls.length - fresh.length} 条已在列表中，未重复添加（已下载过的在「已完成」页签）`);
+    let fresh = urls;
+    if (mode === 'link') {
+      const part = partitionExisting(urls);
+      reportDuplicates(part.activeDup, part.doneDup, part.fresh.length + part.doneDup.length > 0);
+      for (const t of part.doneDup) {
+        clearRetryTimer(t); t.retryCount = 0;
+        t.forceRedownload = true; t.state = 'waiting'; t.pct = 0;
+      }
+      if (part.doneDup.length) { tab = 'active'; $('txtSearch').value = ''; }
+      fresh = part.fresh;
+      if (!fresh.length) { renderTasks(); runQueue(); return; }
     }
-    if (!fresh.length) { renderTasks(); return; }
     upsertTasks(fresh.map((u) => ({ url: u, title: u, author: '-', platform: '', fromHome: mode === 'home',
       duration: null, views: null, uploadDate: '', thumb: '' })), 'waiting');
     runQueue();
@@ -689,7 +751,7 @@ async function init() {
     clearRetryTimer(t);
     t.retryCount = 0;
     t.useSourceCookies = true;
-    if (t.state === 'done' || t.state === 'skipped') { renderTasks(); return; }
+    if (t.state === 'done' || t.state === 'skipped') { redownloadTask(t); return; }
     if (t.retryKind === 'parse' && t.state === 'failed') {
       doExtract([t.url], { force: true, useSourceCookies: true });
     } else {
@@ -701,6 +763,10 @@ async function init() {
   window.api.on('task:delete', (url) => {
     const t = tasks.find((x) => x.url === url);
     if (t) deleteTask(t);
+  });
+  window.api.on('task:redownload', (url) => {
+    const t = tasks.find((x) => x.url === url);
+    if (t) redownloadTask(t);
   });
   window.api.on('status', setStatus);
   window.api.on('log', writeLog);
@@ -743,12 +809,10 @@ async function init() {
     // 只记录，不立刻判失败（yt-dlp 内部重试可能救回来）；最终成败看主进程返回
     if (currentTask) currentTask.sawError = true;
   });
-  window.api.on('download:done', ({ stopped, fileInfo, error }) => {
-    if (currentTask && fileInfo) currentTask.fileInfo = fileInfo;
-    if (currentTask && !stopped && !error && currentTask.state === 'downloading') {
-      currentTask.state = 'done'; currentTask.pct = 100;
-    }
-    persistDone();
+  window.api.on('download:done', ({ fileInfo, error }) => {
+    // 只记文件信息；成败由 runQueue 按主进程返回判定，这里抢先标 done
+    // 会把失败/跳过误标已完成并持久化（v5.0.9 bug）。
+    if (currentTask && fileInfo && !error) currentTask.fileInfo = fileInfo;
     renderTasks();
   });
   let updateModalShown = false;

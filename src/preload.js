@@ -23,7 +23,7 @@ contextBridge.exposeInMainWorld('api', {
     const allowed = ['status', 'log', 'download:destination', 'download:progress',
       'download:skipped', 'download:error-line', 'download:done',
       'update:available', 'update:progress', 'window:maximized', 'extract:progress', 'extract:enrich',
-      'extract:row', 'extract:error', 'download:stage', 'task:delete', 'task:retry-source'];
+      'extract:row', 'extract:error', 'download:stage', 'task:delete', 'task:retry-source', 'task:redownload'];
     if (allowed.includes(channel)) ipcRenderer.on(channel, (_e, data) => fn(data));
   },
 });

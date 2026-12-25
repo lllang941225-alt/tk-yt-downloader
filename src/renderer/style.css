@@ -324,3 +324,5 @@ input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); c
   max-height:180px; overflow-y:auto; white-space:pre-wrap; margin-bottom:20px;
   background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-l); padding:11px 13px; }
 .modal-btns { display:flex; gap:10px; justify-content:center; }
+
+.item.highlight { outline: 2px solid var(--accent, #0071e3); outline-offset: 2px; transition: outline-color .3s; }
