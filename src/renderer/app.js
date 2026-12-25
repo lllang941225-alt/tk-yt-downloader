@@ -15,6 +15,7 @@ let tab = 'active';
 let queueRunning = false;
 let currentTask = null;
 let pauseRequested = false;
+let deleteRequested = false;
 let lastClipboard = '';
 
 function extractUrls(text) {
@@ -139,12 +140,17 @@ function renderTasks() {
       const sub = tab === 'done'
         ? `${esc(t.author)} · ${fmtDuration(t.duration)} · ${fmtSize(size)} · ${fmt}${res ? ' · ' + res : ''} · ${esc(t.platform)}`
         : `${esc(t.author)} · ${fmtDuration(t.duration)} · 浏览 ${fmtViews(t.views)} · ${esc(t.uploadDate || '-')} · ${esc(t.platform)}`;
-      const stText = STATE_TEXT[t.state] +
-        (t.state === 'downloading' && t.pct != null ? ` ${t.pct}%${t.speed ? ' · ' + t.speed : ''}` : '');
-      const act = t.state === 'downloading'
-        ? `<button class="icon-btn" data-act="pause" data-url="${esc(t.url)}" title="暂停">⏸</button>`
-        : (t.state === 'paused' || t.state === 'failed')
-          ? `<button class="icon-btn" data-act="resume" data-url="${esc(t.url)}" title="继续">▶</button>` : '';
+      const stText = t.state === 'downloading'
+        ? `${t.stage || '解析中'}${t.pct ? ' ' + t.pct + '%' : ''}${t.speed ? ' · ' + t.speed : ''}${t.eta ? ' · 剩余 ' + t.eta : ''}`
+        : STATE_TEXT[t.state];
+      const del = `<button class="icon-btn" data-act="delete" data-url="${esc(t.url)}" title="删除">🗑</button>`;
+      const act = t.state === 'parsing'
+        ? `<button class="icon-btn" data-act="cancel-parse" data-url="${esc(t.url)}" title="取消解析">✕ 取消</button>`
+        : t.state === 'downloading'
+          ? `<button class="icon-btn" data-act="pause" data-url="${esc(t.url)}" title="暂停">⏸</button>${del}`
+          : (t.state === 'paused' || t.state === 'failed')
+            ? `<button class="icon-btn" data-act="resume" data-url="${esc(t.url)}" title="继续">▶</button>${del}`
+            : t.state === 'waiting' ? del : '';
       return `<div class="item">
         <input type="checkbox" data-check="${esc(t.url)}" ${t.checked !== false ? 'checked' : ''}>
         ${t.thumb ? `<img class="thumb" src="${esc(t.thumb)}" loading="lazy" onerror="this.style.visibility='hidden'">` : '<div class="thumb" style="width:84px;height:48px"></div>'}
@@ -169,7 +175,20 @@ function renderTasks() {
         const t = tasks.find((x) => x.url === b.dataset.url);
         if (!t) return;
         if (b.dataset.act === 'pause') pauseTask(t);
-        else { t.state = 'waiting'; renderTasks(); runQueue(); }
+        else if (b.dataset.act === 'cancel-parse') {
+          window.api.cancelExtract(t.url);
+          tasks = tasks.filter((x) => x !== t);
+          writeLog('已取消解析：' + t.url);
+          renderTasks();
+        } else if (b.dataset.act === 'delete') {
+          if (t === currentTask && t.state === 'downloading') {
+            deleteRequested = true;
+            window.api.stopDownload();
+          }
+          tasks = tasks.filter((x) => x !== t);
+          persistDone();
+          renderTasks();
+        } else { t.state = 'waiting'; renderTasks(); runQueue(); }
       });
     });
   }
@@ -214,8 +233,12 @@ async function runQueue() {
     next.state = 'downloading';
     pauseRequested = false;
     renderTasks();
+    deleteRequested = false;
+    next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
+    renderTasks();
     const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link', Number($('numLimit').value) || 50);
-    if (pauseRequested) next.state = 'paused';
+    if (deleteRequested) { /* 已删除，不回写状态 */ }
+    else if (pauseRequested) next.state = 'paused';
     else if (!r.ok) {
       next.state = 'failed';
       if (r.error) writeLog('下载失败：' + r.error);
@@ -419,12 +442,29 @@ async function init() {
   window.api.on('status', setStatus);
   window.api.on('log', writeLog);
   window.api.on('download:destination', () => {});
-  window.api.on('download:progress', ({ pct, speed }) => {
+  window.api.on('download:progress', ({ pct, speed, eta }) => {
     if (currentTask) {
       currentTask.pct = Number(pct);
       currentTask.speed = speed;
+      currentTask.eta = eta;
+      currentTask.stage = '下载中';
       renderTasks();
     }
+  });
+  window.api.on('download:stage', (stage) => {
+    if (currentTask && currentTask.stage !== stage) {
+      currentTask.stage = stage;
+      renderTasks();
+    }
+  });
+  window.api.on('extract:row', ({ sourceUrl, rows }) => {
+    // 先出一条显示一条：去掉该链接的解析占位，换上真实条目
+    tasks = tasks.filter((t) => !(t.state === 'parsing' && t.url === sourceUrl));
+    upsertTasks(rows, 'waiting');
+  });
+  window.api.on('extract:error', ({ sourceUrl }) => {
+    tasks = tasks.filter((t) => !(t.state === 'parsing' && t.url === sourceUrl));
+    renderTasks();
   });
   window.api.on('download:skipped', () => {
     if (currentTask) { currentTask.state = 'skipped'; currentTask.pct = 100; }

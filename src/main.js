@@ -34,7 +34,7 @@ function defaultSettings() {
     outputDir: 'E:\\VideoDownloaded',
     maxHeight: '1080',
     format: 'mp4',
-    fragments: 4,
+    fragments: 8,
     proxy: '',
     cookiesBrowser: 'chrome', // 默认固定 chrome
     autoUpdate: true,
@@ -250,10 +250,23 @@ function friendlyError(errText) {
   return first ? first.trim() : '解析失败，检查链接和网络后重试';
 }
 
-function runYtDlp(args) {
+const extractJobs = new Map(); // url -> {proc, cancelled}
+function killTree(proc) {
+  if (!proc || proc.killed) return;
+  if (process.platform === 'win32') {
+    spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true });
+  } else { try { proc.kill('SIGKILL'); } catch { /* ignore */ } }
+}
+function runYtDlp(args, jobKey) {
   return new Promise((resolve) => {
     const p = enginePaths();
     const proc = spawn(p.ytDlp, args, { windowsHide: true });
+    if (jobKey) {
+      const job = extractJobs.get(jobKey) || { cancelled: false };
+      job.proc = proc;
+      extractJobs.set(jobKey, job);
+      if (job.cancelled) killTree(proc);
+    }
     let out = ''; let err = '';
     proc.stdout.setEncoding('utf8'); proc.stderr.setEncoding('utf8');
     proc.stdout.on('data', (d) => { out += d; });
@@ -264,21 +277,65 @@ function runYtDlp(args) {
 }
 
 const extractCache = new Map(); // key -> {rows, errors, at}
+const urlCache = new Map(); // mode|limit|url -> {rows, at}
 let enrichSeq = 0;
 
+// 提取提速：YouTube 用 android_vr client 免 JS challenge（不用 deno 解签名），
+// 元数据（标题/作者/时长/浏览量/封面/日期）完整；但该 client 只有低清格式，
+// 所以提取行不带分辨率/大小（徽章按设置清晰度显示），下载仍走完整解析。
+const FAST_ARGS = ['--extractor-args', 'youtube:player_client=android_vr', '--no-check-formats'];
+
 async function extractOne(url, args) {
-  const { out, err } = await runYtDlp(args);
+  const { out, err } = await runYtDlp(args, url);
   try { return { parsed: JSON.parse(out), err }; }
   catch { return { parsed: null, err }; }
 }
+const isCancelled = (url) => !!(extractJobs.get(url) || {}).cancelled;
 
-// Cookies 解密（chrome）会拖慢解析：先无 cookies，失败再带 cookies 重试。
-async function extractWithFallback(url, baseArgs) {
-  let r = await extractOne(url, [...baseArgs, ...commonArgs(false), url]);
-  if (!r.parsed && settings.cookiesBrowser) {
-    r = await extractOne(url, [...baseArgs, ...commonArgs(true), url]);
+// 先快速+无 cookies；失败带 cookies；再失败回退默认 client+cookies（年龄/登录类）。
+async function extractWithFallback(url, baseArgs, fast) {
+  const attempts = [];
+  if (fast) attempts.push([...baseArgs, ...FAST_ARGS, ...commonArgs(false), url]);
+  attempts.push([...baseArgs, ...(fast ? FAST_ARGS : []), ...commonArgs(false), url]);
+  if (settings.cookiesBrowser) {
+    attempts.push([...baseArgs, ...(fast ? FAST_ARGS : []), ...commonArgs(true), url]);
+    if (fast) attempts.push([...baseArgs, ...commonArgs(true), url]);
+  }
+  let r = { parsed: null, err: '' };
+  for (const args of attempts) {
+    if (isCancelled(url)) return { parsed: null, err: '', cancelled: true };
+    r = await extractOne(url, args);
+    if (r.parsed) return r;
   }
   return r;
+}
+
+function cleanFastRows(rows) {
+  // android_vr 只有 360p 格式，分辨率/大小不可信，清掉免得徽章误导
+  for (const r of rows) {
+    if (r.platform === 'YouTube') { r.width = null; r.height = null; r.size = null; }
+  }
+  return rows;
+}
+
+// 后台预取完整 info json（默认 client、全格式），下载时 --load-info-json 复用，
+// 省掉下载阶段重新解析。提取出结果后在后台跑，用户勾选的功夫就备好了。
+const crypto = require('crypto');
+const infoCacheDir = () => path.join(userData(), 'info-cache');
+const infoFileFor = (url) => path.join(infoCacheDir(),
+  crypto.createHash('sha1').update(url).digest('hex') + '.json');
+async function prefetchInfo(url) {
+  try {
+    const f = infoFileFor(url);
+    if (fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs < 25 * 60 * 1000) return;
+    fs.mkdirSync(infoCacheDir(), { recursive: true });
+    const base = ['-J', '--no-playlist', '--no-warnings', '--ignore-errors'];
+    let r = await extractOne(url, [...base, ...commonArgs(false), url]);
+    if (!r.parsed && settings.cookiesBrowser) {
+      r = await extractOne(url, [...base, ...commonArgs(true), url]);
+    }
+    if (r.parsed) fs.writeFileSync(f, JSON.stringify(r.parsed), 'utf8');
+  } catch { /* 预取失败不影响下载，下载时正常解析 */ }
 }
 
 async function extract(urls, limit, mode) {
@@ -288,22 +345,46 @@ async function extract(urls, limit, mode) {
   if (hit && Date.now() - hit.at < 10 * 60 * 1000) {
     return { rows: hit.rows, errors: hit.errors, cached: true };
   }
+  for (const u of urls) extractJobs.set(u, { cancelled: false });
   const rows = []; const errors = [];
   const t0 = Date.now();
-  for (let i = 0; i < urls.length; i++) {
-    send('extract:progress', { done: i, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
-    const url = urls[i];
-    // 单条：--no-playlist 轻量解析；主页：--flat-playlist 先出列表不等全量
-    const base = mode === 'home'
-      ? ['-J', '--flat-playlist', '--no-warnings', '--ignore-errors', '--playlist-end', String(limit)]
-      : ['-J', '--no-playlist', '--no-warnings', '--ignore-errors'];
-    const { parsed, err } = await extractWithFallback(url, base);
-    if (parsed) rows.push(...toRows(parsed, url));
-    else errors.push(friendlyError(err));
+  let done = 0;
+  const queue = [...urls];
+  async function worker() {
+    while (queue.length) {
+      const url = queue.shift();
+      if (isCancelled(url)) { done++; continue; }
+      const ukey = `${mode}|${limit}|${url}`;
+      const uhit = urlCache.get(ukey);
+      if (uhit && Date.now() - uhit.at < 10 * 60 * 1000) {
+        rows.push(...uhit.rows);
+        send('extract:row', { sourceUrl: url, rows: uhit.rows });
+        done++;
+        send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
+        continue;
+      }
+      const base = mode === 'home'
+        ? ['-J', '--flat-playlist', '--no-warnings', '--ignore-errors', '--playlist-end', String(limit)]
+        : ['-J', '--no-playlist', '--no-warnings', '--ignore-errors'];
+      const { parsed, err, cancelled } = await extractWithFallback(url, base, mode !== 'home');
+      done++;
+      send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
+      if (cancelled || isCancelled(url)) continue;
+      if (parsed) {
+        const r = cleanFastRows(toRows(parsed, url));
+        rows.push(...r);
+        urlCache.set(ukey, { rows: r, at: Date.now() });
+        send('extract:row', { sourceUrl: url, rows: r }); // 先出一条显示一条
+        if (mode !== 'home') r.forEach((row) => prefetchInfo(row.url));
+      } else {
+        const fe = friendlyError(err);
+        errors.push(fe);
+        send('extract:error', { sourceUrl: url, error: fe });
+      }
+    }
   }
-  send('extract:progress', { done: urls.length, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
+  await Promise.all(Array.from({ length: Math.min(4, urls.length) }, worker));
   extractCache.set(key, { rows, errors, at: Date.now() });
-  // 主页 flat 列表缺浏览量/发布时间：后台逐条补，补一条推一条，不挡界面
   if (mode === 'home') enrichRows(rows);
   return { rows, errors };
 }
@@ -311,22 +392,28 @@ async function extract(urls, limit, mode) {
 async function enrichRows(rows) {
   const seq = ++enrichSeq;
   const missing = rows.filter((r) => r.views == null || !r.uploadDate);
-  for (const row of missing) {
-    if (seq !== enrichSeq) return; // 新一轮提取已开始，旧补数作废
-    const { parsed } = await extractWithFallback(row.url,
-      ['-J', '--no-playlist', '--no-warnings', '--ignore-errors']);
-    if (!parsed || seq !== enrichSeq) continue;
-    const full = toRows(parsed, row.url)[0];
-    if (!full) continue;
-    Object.assign(row, {
-      views: full.views ?? row.views,
-      uploadDate: full.uploadDate || row.uploadDate,
-      duration: full.duration ?? row.duration,
-      author: full.author !== '-' ? full.author : row.author,
-      thumb: row.thumb || full.thumb,
-    });
-    send('extract:enrich', row);
+  const queue = [...missing];
+  async function worker() {
+    while (queue.length) {
+      if (seq !== enrichSeq) return;
+      const row = queue.shift();
+      const { parsed } = await extractWithFallback(row.url,
+        ['-J', '--no-playlist', '--no-warnings', '--ignore-errors'], true);
+      if (!parsed || seq !== enrichSeq) continue;
+      const full = toRows(parsed, row.url)[0];
+      if (!full) continue;
+      Object.assign(row, {
+        views: full.views ?? row.views,
+        uploadDate: full.uploadDate || row.uploadDate,
+        duration: full.duration ?? row.duration,
+        author: full.author !== '-' ? full.author : row.author,
+        thumb: row.thumb || full.thumb,
+      });
+      send('extract:enrich', row);
+      prefetchInfo(row.url);
+    }
   }
+  await Promise.all(Array.from({ length: Math.min(4, missing.length || 1) }, worker));
 }
 
 // ---------- download ----------
@@ -342,20 +429,30 @@ function download(links, mode, limit) {
     const batchFile = path.join(userData(), 'links_gui.txt');
     fs.writeFileSync(batchFile, links.join('\n'), 'utf8');
     const height = settings.maxHeight || '1080';
+    // 单条且有预取的完整 info json（25 分钟内）就复用，跳过重新解析
+    let infoFile = null;
+    if (links.length === 1 && mode !== 'home') {
+      const f = infoFileFor(links[0]);
+      if (fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs < 25 * 60 * 1000) infoFile = f;
+    }
+    send('download:stage', infoFile ? '连接中' : '解析中');
+    status(infoFile ? '连接中...' : '解析中...');
     const args = [
       '--ffmpeg-location', p.bin,
       '-f', `bv*[height<=${height}][ext=mp4]+ba[ext=m4a]/b[height<=${height}][ext=mp4]/bv*[height<=${height}]+ba/b`,
       '--merge-output-format', settings.format || 'mp4',
       '-o', path.join(settings.outputDir, '%(uploader)s - %(title).80B [%(id)s].%(ext)s'),
       '--embed-thumbnail',
-      '--concurrent-fragments', String(settings.fragments || 4),
+      '--concurrent-fragments', String(settings.fragments || 8),
       '--retries', '10', '--fragment-retries', '10', '--ignore-errors',
       '--download-archive', archiveFile(),
       '--no-mtime', '--progress', '--newline',
-      ...commonArgs(),
+      // 有 info json 时先无 cookies（免解密等待），失败自动带 cookies 重试
+      ...commonArgs(!infoFile),
     ];
     if (mode === 'home') args.push('--playlist-end', String(limit || 50));
-    args.push('-a', batchFile);
+    if (infoFile) args.push('--load-info-json', infoFile);
+    else args.push('-a', batchFile);
     log(`==== 开始下载 ${links.length} 条 ====`);
     status('下载中...');
     stopped = false;
@@ -376,8 +473,17 @@ function download(links, mode, limit) {
       send('download:done', { stopped: false, error: e.message });
       resolve({ ok: false, error: e.message });
     });
-    downloadProc.on('close', () => {
+    downloadProc.on('close', async (code) => {
       downloadProc = null;
+      if (!stopped && code !== 0 && infoFile && !download._retried) {
+        // info json 过期/失效：删缓存，正常解析重试一次
+        download._retried = true;
+        try { fs.rmSync(infoFile, { force: true }); } catch { /* ignore */ }
+        log('缓存解析失效，重新解析下载...');
+        const r = await download(links, mode, limit);
+        download._retried = false;
+        return resolve(r);
+      }
       let fileInfo = null;
       if (lastDestination) {
         // 合并后扩展名可能变，按同名不同扩展找实际文件
@@ -403,11 +509,19 @@ function download(links, mode, limit) {
 }
 
 function handleDlLine(line) {
+  if (/Extracting URL|Downloading (webpage|player|m3u8|api)/.test(line)) {
+    send('download:stage', '解析中'); return;
+  }
+  if (/\[info\]|Downloading 1 format|Merging formats/.test(line)) {
+    send('download:stage', '连接中');
+  }
   let m = line.match(/\[download\]\s+Destination:\s+(.+)$/);
+  if (m) send('download:stage', '连接中');
   if (m) { lastDestination = m[1].trim(); send('download:destination', lastDestination); log(line); return; }
   m = line.match(/\[download\]\s+([\d.]+)%\s+of\s+~?\s*(\S+)\s+at\s+(\S+)\s+ETA\s+(\S+)/);
   if (m) {
     status(`下载中 ${m[1]}% · ${m[3]} · 剩余 ${m[4]}`);
+    send('download:stage', '下载中');
     send('download:progress', { pct: m[1], speed: m[3], eta: m[4] });
     return;
   }
@@ -546,6 +660,13 @@ ipcMain.handle('extract', async (_e, { urls, limit, mode }) => {
 });
 ipcMain.handle('download:start', (_e, { links, mode, limit }) => download(links, mode, limit));
 ipcMain.handle('download:stop', () => stopDownload());
+ipcMain.handle('extract:cancel', (_e, url) => {
+  const job = extractJobs.get(url) || { cancelled: false };
+  job.cancelled = true;
+  extractJobs.set(url, job);
+  if (job.proc) killTree(job.proc);
+  return { ok: true };
+});
 ipcMain.handle('clipboard:read', () => clipboard.readText());
 ipcMain.handle('engine:update', async () => {
   try { return await updateEngine(); }

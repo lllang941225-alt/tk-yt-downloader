@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('api', {
   extract: (urls, limit, mode) => ipcRenderer.invoke('extract', { urls, limit, mode }),
   startDownload: (links, mode, limit) => ipcRenderer.invoke('download:start', { links, mode, limit }),
   stopDownload: () => ipcRenderer.invoke('download:stop'),
+  cancelExtract: (url) => ipcRenderer.invoke('extract:cancel', url),
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
   updateEngine: () => ipcRenderer.invoke('engine:update'),
   checkUpdate: (manual) => ipcRenderer.invoke('update:check', manual),
@@ -19,7 +20,8 @@ contextBridge.exposeInMainWorld('api', {
   on: (channel, fn) => {
     const allowed = ['status', 'log', 'download:destination', 'download:progress',
       'download:skipped', 'download:error-line', 'download:done',
-      'update:available', 'update:progress', 'window:maximized', 'extract:progress', 'extract:enrich'];
+      'update:available', 'update:progress', 'window:maximized', 'extract:progress', 'extract:enrich',
+      'extract:row', 'extract:error', 'download:stage'];
     if (allowed.includes(channel)) ipcRenderer.on(channel, (_e, data) => fn(data));
   },
 });
