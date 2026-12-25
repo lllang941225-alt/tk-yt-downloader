@@ -1,0 +1,3 @@
+# Paste video URLs here, one per line. TikTok and YouTube both work.
+# TikTok profile / YouTube playlist / channel links also work (batch download).
+# Lines starting with # are ignored. Already-downloaded videos are skipped automatically.

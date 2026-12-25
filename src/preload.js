@@ -1,0 +1,25 @@
+'use strict';
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('api', {
+  getState: () => ipcRenderer.invoke('state:get'),
+  saveSettings: (patch) => ipcRenderer.invoke('settings:save', patch),
+  pickFolder: () => ipcRenderer.invoke('folder:pick'),
+  openFolder: () => ipcRenderer.invoke('folder:open'),
+  extract: (urls, limit, mode) => ipcRenderer.invoke('extract', { urls, limit, mode }),
+  startDownload: (links, mode, limit) => ipcRenderer.invoke('download:start', { links, mode, limit }),
+  stopDownload: () => ipcRenderer.invoke('download:stop'),
+  readClipboard: () => ipcRenderer.invoke('clipboard:read'),
+  updateEngine: () => ipcRenderer.invoke('engine:update'),
+  checkUpdate: (manual) => ipcRenderer.invoke('update:check', manual),
+  applyUpdate: () => ipcRenderer.invoke('update:apply'),
+  winMinimize: () => ipcRenderer.send('window:minimize'),
+  winMaximize: () => ipcRenderer.send('window:maximize'),
+  winClose: () => ipcRenderer.send('window:close'),
+  on: (channel, fn) => {
+    const allowed = ['status', 'log', 'download:destination', 'download:progress',
+      'download:skipped', 'download:error-line', 'download:done',
+      'update:available', 'update:progress', 'window:maximized', 'extract:progress', 'extract:enrich'];
+    if (allowed.includes(channel)) ipcRenderer.on(channel, (_e, data) => fn(data));
+  },
+});

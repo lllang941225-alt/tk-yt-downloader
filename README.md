@@ -1,8 +1,11 @@
-# TK + YouTube 视频下载器
+# 浪驰下载器
 
-Windows 小工具：粘贴 TikTok / YouTube 链接批量下载（yt-dlp 内核，首次运行自动下载引擎）。
+TikTok / YouTube 视频下载工具（yt-dlp 内核）。
 
-**下载**：到 [Releases](https://github.com/lllang941225-alt/tk-yt-downloader/releases) 下载最新 `tk-yt-downloader-vX.zip`，解压到英文路径（如 `E:\tk-yt-downloader`），双击 `START-GUI.bat`。
+**下载（新版 v5.0.0，Electron 界面）**：到 [Releases](https://github.com/lllang941225-alt/tk-yt-downloader/releases) 下载 `langchi-downloader-windows-portable-v5.0.0.zip`，解压到英文路径，双击 `LangchiDownloader.exe`，免组装。首次运行自动下载引擎（需能连 GitHub）。
 
-软件带在线更新：启动自动检查新版本（可关），更新保留设置、链接、下载记录和引擎。
-详细说明见包内 README.txt。
+界面与「muse 浪潮专用多开」同风格（macOS 毛玻璃、六套主题），双模式链接/主页批量、提取预览、浏览量+时间筛选、任务卡片暂停/继续、下载中/已完成页签、搜索、粘贴URL、监视剪贴板、在线更新。
+
+老 PowerShell 版（v4.x）保留在 `legacy-powershell/`，其在线更新升不到 v5；新版解压到老版文件夹旁可兼容读取老版 config.txt / archive.txt / bin。
+
+详细说明见 README-使用说明.md。

@@ -1,0 +1,1 @@
+{"description":"浪驰下载器：TikTok / YouTube 视频下载（yt-dlp 内核，提取预览、主页批量、浏览量/时间筛选、在线更新）","devDependencies":{"electron":"38.2.0"},"license":"MIT","main":"main.js","name":"langchi-downloader","productName":"浪驰下载器","scripts":{"start":"electron ."},"version":"5.0.0"}

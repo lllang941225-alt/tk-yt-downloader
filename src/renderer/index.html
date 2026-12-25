@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-ui-theme="macos">
+<head>
+<meta charset="UTF-8">
+<title>浪驰下载器</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="titlebar">
+  <div class="lights">
+    <button class="light close" id="btnClose" data-glyph="✕" title="关闭"></button>
+    <button class="light min" id="btnMin" data-glyph="–" title="最小化"></button>
+    <button class="light max" id="btnMax" data-glyph="+" title="最大化"></button>
+  </div>
+  <div class="app-title">浪驰下载器<span class="ver" id="verText"></span></div>
+  <div class="spacer"></div>
+  <div class="theme-dots" id="themeDots"><span class="lbl">主题</span></div>
+</div>
+<div class="main">
+  <div class="banner" id="updateBanner">
+    <span id="updateText"></span><div class="spacer"></div>
+    <button class="btn primary small" id="btnApplyUpdate">立即更新</button>
+    <button class="btn small" id="btnDismissUpdate">以后再说</button>
+  </div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <div class="seg">
+        <button id="modeLink" class="on">链接下载</button>
+        <button id="modeHome">主页批量下载</button>
+      </div>
+      <div class="row" id="limitRow" style="display:none">
+        <label class="f">提取条数</label>
+        <input type="number" id="numLimit" min="1" max="200" value="50" style="width:76px">
+      </div>
+    </div>
+    <div style="height:12px"></div>
+    <h3 id="linksTitle">视频链接（一行一条，分享整段文字直接粘）</h3>
+    <div class="hint" id="extractHint">先点「提取」看标题/封面，确认没贴错再下；赶时间也可以直接下载</div>
+    <textarea class="links" id="txtLinks" placeholder="把 TikTok / YouTube 链接贴到这里，一行一条"></textarea>
+    <div class="row" style="margin-top:12px">
+      <button class="btn primary" id="btnExtract">提 取</button>
+      <button class="btn" id="btnDirect">直接下载</button>
+      <button class="btn primary" id="btnDownloadSel" disabled>下载选中</button>
+      <button class="btn danger" id="btnStop" disabled>停 止</button>
+      <div style="flex:1"></div>
+      <button class="btn small" id="btnSelAll">全选</button>
+      <button class="btn small" id="btnSelNone">反选</button>
+    </div>
+    <div class="row" id="filterRow" style="display:none;margin-top:12px">
+      <label class="f">最低浏览量</label>
+      <input type="text" id="txtMinViews" placeholder="如 100000，留空不限" style="width:170px">
+      <label class="f">时间范围</label>
+      <select id="cmbTimeRange">
+        <option value="0">全部</option><option value="7">最近7天</option>
+        <option value="30">最近30天</option><option value="90">最近90天</option>
+        <option value="180">最近180天</option><option value="365">最近一年</option>
+      </select>
+      <span class="filter-count" id="filterCount"></span>
+    </div>
+  </div>
+  <div class="card">
+    <div class="toolbar">
+      <button class="btn primary" id="btnPaste">+ 粘贴URL</button>
+      <button class="btn" id="btnAllStart" title="全部开始">▶ 全部开始</button>
+      <button class="btn" id="btnAllPause" title="全部暂停">⏸ 全部暂停</button>
+      <div class="tabs">
+        <button id="tabActive" class="on">下载中</button>
+        <button id="tabDone">已完成</button>
+      </div>
+      <input type="text" class="search" id="txtSearch" placeholder="搜索标题 / 作者">
+      <label class="switch-row"><input type="checkbox" id="chkClipboard">监视系统剪贴板</label>
+    </div>
+    <div class="hint">提取后勾选点「下载选中」，或直接下载；每条可单独暂停/继续</div>
+    <div class="results" id="results"><div class="empty">还没有任务，贴链接点「提取」或「+ 粘贴URL」</div></div>
+  </div>
+  <div class="card">
+    <h3>保存与设置</h3>
+    <div class="hint">设置自动保存，下次打开还在</div>
+    <div class="row">
+      <label class="f">保存文件夹</label>
+      <input type="text" id="txtOut" class="grow">
+      <button class="btn small" id="btnBrowse">更改保存文件夹</button>
+      <button class="btn small" id="btnOpen">打开保存文件夹</button>
+    </div>
+    <div style="height:14px"></div>
+    <div class="settings">
+      <div class="field"><label>清晰度</label>
+        <select id="cmbQuality">
+          <option value="720">720p</option><option value="1080">1080p</option>
+          <option value="1440">1440p</option><option value="2160">2160p</option>
+          <option value="9999">最高</option>
+        </select></div>
+      <div class="field"><label>格式</label>
+        <select id="cmbFormat"><option value="mp4">mp4</option><option value="mkv">mkv</option><option value="webm">webm</option></select></div>
+      <div class="field"><label>分片并发</label>
+        <input type="number" id="numFrag" min="1" max="16" value="4"></div>
+      <div class="field"><label>Cookies</label>
+        <select id="cmbCookies">
+          <option value="">不用</option><option value="chrome">chrome</option>
+          <option value="edge">edge</option><option value="firefox">firefox</option>
+        </select></div>
+      <div class="field"><label>代理</label>
+        <input type="text" id="txtProxy" placeholder="开 TUN 留空"></div>
+      <label class="switch-row"><input type="checkbox" id="chkAutoUpdate">自动检查更新</label>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button class="btn small" id="btnUpdateEngine">更新内核</button>
+      <button class="btn small" id="btnCheckUpdate">检查更新</button>
+    </div>
+  </div>
+  <div class="card">
+    <h3>日志</h3>
+    <div style="height:8px"></div>
+    <div class="log" id="log"></div>
+  </div>
+</div>
+<div class="statusbar"><span class="dot"></span><span id="statusText">就绪</span></div>
+<script src="app.js"></script>
+</body>
+</html>
