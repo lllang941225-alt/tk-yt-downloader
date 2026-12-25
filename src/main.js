@@ -141,6 +141,8 @@ function enginePaths() {
     ffmpeg: pick('ffmpeg.exe'),
     deno: pick('deno.exe'),
     qjs: pick('qjs.exe'),
+    potPlugin: path.join(binDir(), 'yt-dlp-plugins', 'bgutil-ytdlp-pot-provider.zip'),
+    potServer: path.join(binDir(), 'pot-server'),
     bin: binDir(),
   };
 }
@@ -204,6 +206,24 @@ async function ensureEngine() {
     fs.writeFileSync(path.join(binDir(), 'qjs.exe'),
       await fetchBuffer('https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-windows-x86_64.exe', 300000));
   }
+  // PO Token（过 YouTube 机器人验证，不依赖登录）：bgutil 插件 + 生成脚本。
+  // 脚本用 Electron 自带 Node 跑（ELECTRON_RUN_AS_NODE），不另下 node.exe。
+  try {
+    if (!fs.existsSync(p.potPlugin)) {
+      status('首次运行：正在下载 PO Token 插件...');
+      fs.mkdirSync(path.dirname(p.potPlugin), { recursive: true });
+      fs.writeFileSync(p.potPlugin, await fetchBuffer(
+        'https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/2.0.2/bgutil-ytdlp-pot-provider.zip', 300000));
+    }
+    if (!fs.existsSync(path.join(p.potServer, 'build', 'generate_once.js'))) {
+      status('首次运行：正在下载 PO Token 生成脚本（约 14MB）...');
+      const zip = path.join(binDir(), 'pot-server.zip');
+      fs.writeFileSync(zip, await fetchBuffer(
+        'https://github.com/lllang941225-alt/tk-yt-downloader/releases/download/v5.0.11/pot-server.zip', 600000));
+      await expandZip(zip, binDir());
+      fs.rmSync(zip, { force: true });
+    }
+  } catch (e) { log('PO Token 组件下载失败（不影响普通下载）：' + e.message); }
   status('就绪');
   return enginePaths();
 }
@@ -225,6 +245,13 @@ function commonArgs(withCookies = true, opts = {}) {
   const args = [];
   if (fs.existsSync(p.qjs)) args.push('--js-runtimes', `quickjs:${p.qjs}`);
   if (fs.existsSync(p.deno)) args.push('--js-runtimes', `deno:${p.deno}`); // 旧装备选
+  // PO Token：YouTube 机器人验证时自动生成（插件按需调用，普通视频不触发）
+  if (fs.existsSync(p.potPlugin) &&
+      fs.existsSync(path.join(p.potServer, 'build', 'generate_once.js'))) {
+    args.push('--plugin-dirs', path.dirname(p.potPlugin));
+    args.push('--js-runtimes', `node:${process.execPath}`);
+    args.push('--extractor-args', `youtubepot-bgutilscript:server_home=${p.potServer}`);
+  }
   if (settings.proxy && settings.proxy.trim()) args.push('--proxy', settings.proxy.trim());
   if (withCookies && opts.useSourceCookies && hasSourceCookies()) {
     // 右键「打开源网页并重试」抓的访客 cookies，优先用它（过机器人验证/刷新状态）
@@ -314,7 +341,7 @@ function friendlyError(errText) {
     : '读取浏览器 Cookies 失败，关掉浏览器再试，或设置里 Cookies 改「文件」导入 cookies.txt';
   if (/Unsupported URL/.test(e)) return '这个链接不支持，换个视频链接试试';
   if (/Private video|private account|This video is private/.test(e)) return '这是私密视频/账号，需要登录 Cookies 才能下（设置里选文件或浏览器）';
-  if (/Sign in to confirm|age-restricted|age restricted|login required|Login required/.test(e)) return '平台要求登录验证，设置里 Cookies 选「文件」导入 cookies.txt，或选浏览器再试';
+  if (/Sign in to confirm|age-restricted|age restricted|login required|Login required/.test(e)) return 'YouTube 机器人验证（出口 IP 被盯上）：已自动带 PO Token 重试，仍不行就 Cookies 选 chrome、右键打开源网页并重试，或换节点 IP';
   if (/HTTP Error 403/.test(e)) return '平台拒绝了（403），更新内核或换 Cookies 再试';
   if (/HTTP Error 404|Video unavailable|not available/.test(e)) return '视频不存在或已被删除';
   if (/HTTP Error 429|rate.?limit|Too Many Requests/.test(e)) return '请求太频繁被限流了，等几分钟再试';
@@ -335,7 +362,7 @@ function killTree(proc) {
 function runYtDlp(args, jobKey, timeoutMs) {
   return new Promise((resolve) => {
     const p = enginePaths();
-    const proc = spawn(p.ytDlp, args, { windowsHide: true });
+    const proc = spawn(p.ytDlp, args, { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
     if (jobKey) {
       const job = extractJobs.get(jobKey) || { cancelled: false };
       job.proc = proc;
@@ -627,35 +654,87 @@ function dpapiUnprotect(base64) {
     ps.stdin.end(base64);
   });
 }
+
+// Windows 共享读复制被 Chrome 锁住的 Cookies 库：PowerShell [IO.File]::Open
+// 带 FileShare.ReadWrite|Delete 打开源文件流式复制；失败再试 esentutl /vss 卷影复制。
+function copyLockedFile(src, dst) {
+  const psCmd = "$src=$env:LANGCHI_SRC; $dst=$env:LANGCHI_DST; " +
+    "$fs=[IO.File]::Open($src,[IO.FileMode]::Open,[IO.FileAccess]::Read," +
+    "([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); " +
+    "$out=[IO.File]::Create($dst); $fs.CopyTo($out); $out.Close(); $fs.Close()";
+  const tryPs = () => new Promise((resolve) => {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
+      { windowsHide: true, env: { ...process.env, LANGCHI_SRC: src, LANGCHI_DST: dst } });
+    let err = '';
+    ps.stderr.on('data', (d) => { err += d; });
+    ps.on('error', (e) => resolve(e.message));
+    ps.on('close', (code) => resolve(code === 0 && fs.existsSync(dst) && fs.statSync(dst).size > 0
+      ? '' : (err.trim().split(/\r?\n/)[0] || `PowerShell 复制退出码 ${code}`)));
+  });
+  const tryEsentutl = () => new Promise((resolve) => {
+    const es = spawn('esentutl.exe', ['/y', src, '/d', dst, '/vss'], { windowsHide: true });
+    let err = '';
+    es.stderr.on('data', (d) => { err += d; });
+    es.stdout.on('data', (d) => { err += d; });
+    es.on('error', (e) => resolve(e.message));
+    es.on('close', (code) => resolve(fs.existsSync(dst) && fs.statSync(dst).size > 0
+      ? '' : (err.trim().split(/\r?\n/).filter(Boolean).pop() || `esentutl 退出码 ${code}`)));
+  });
+  return (async () => {
+    try { fs.copyFileSync(src, dst); return ''; } catch { /* 锁库，走共享读 */ }
+    const e1 = await tryPs();
+    if (!e1) return '';
+    const e2 = await tryEsentutl();
+    if (!e2) return '';
+    return `共享读复制失败（${e1}）；esentutl 卷影复制也失败（${e2}）`;
+  })();
+}
+
 async function prepareBrowserCookies() {
   if (process.platform !== 'win32') return false;
   const browser = settings.cookiesBrowser;
   if (browser !== 'chrome' && browser !== 'edge') return false;
   if (Date.now() - browserCookiesAt < 10 * 60 * 1000 &&
       fs.existsSync(browserCookiesFile())) return true;
+  let stage = '定位浏览器数据目录';
   try {
     const localAppData = process.env.LOCALAPPDATA || '';
     const userDataDir = browser === 'chrome'
       ? path.join(localAppData, 'Google', 'Chrome', 'User Data')
       : path.join(localAppData, 'Microsoft', 'Edge', 'User Data');
+    stage = '读 Local State 主密钥';
     const localState = JSON.parse(
       fs.readFileSync(path.join(userDataDir, 'Local State'), 'utf8'));
     const encKey = Buffer.from(localState.os_crypt.encrypted_key, 'base64');
+    stage = 'DPAPI 解主密钥';
     const key = await dpapiUnprotect(encKey.slice(5).toString('base64')); // 去 DPAPI 前缀
-    const dbSrc = path.join(userDataDir, 'Default', 'Network', 'Cookies');
+    // 找 Cookies 库：Default 和各 Profile 里取最新修改的
+    stage = '找 Cookies 库文件';
+    const candidates = [];
+    for (const name of fs.readdirSync(userDataDir)) {
+      if (name !== 'Default' && !/^Profile /.test(name)) continue;
+      const f = path.join(userDataDir, name, 'Network', 'Cookies');
+      try { candidates.push({ f, m: fs.statSync(f).mtimeMs }); } catch { /* 无 */ }
+    }
+    if (!candidates.length) throw new Error('没找到 Cookies 库（浏览器没装或没登录过）');
+    candidates.sort((a, b) => b.m - a.m);
+    const dbSrc = candidates[0].f;
     const dbCopy = path.join(userData(), 'cookies-db-copy.sqlite');
     fs.mkdirSync(userData(), { recursive: true });
-    let dbPath = dbSrc;
-    try { fs.copyFileSync(dbSrc, dbCopy); dbPath = dbCopy; } catch { /* 共享读直开原库 */ }
+    stage = '复制 Cookies 库';
+    const copyErr = await copyLockedFile(dbSrc, dbCopy);
+    if (copyErr) throw new Error(copyErr);
+    stage = '读 Cookies 数据库';
     const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const db = new DatabaseSync(dbCopy, { readOnly: true });
     const rows = db.prepare(
       "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly " +
       "FROM cookies WHERE host_key LIKE '%youtube.com' OR host_key LIKE '%google.com' " +
       "OR host_key LIKE '%tiktok.com'").all();
     db.close();
+    stage = '解密 Cookies';
     const cookies = [];
-    let failed = 0;
+    let failed = 0; let v20Failed = 0;
     for (const r of rows) {
       try {
         const value = r.encrypted_value && r.encrypted_value.length
@@ -665,19 +744,27 @@ async function prepareBrowserCookies() {
         cookies.push({
           domain: r.host_key, name: r.name, value, path: r.path || '/',
           secure: !!r.is_secure, httpOnly: !!r.is_httponly,
-          // Chrome 时间戳是 1601 年起微秒，换算 Unix 秒
           expirationDate: r.expires_utc ? Math.floor(r.expires_utc / 1e6 - 11644473600) : 0,
         });
-      } catch { failed++; } // v20 app-bound 等解不了的跳过，能解多少算多少
+      } catch {
+        failed++;
+        const pre = r.encrypted_value ? Buffer.from(r.encrypted_value).slice(0, 3).toString('latin1') : '';
+        if (pre === 'v20') v20Failed++;
+      }
     }
-    if (!cookies.length) return false;
+    if (!cookies.length) {
+      log(`自行读取 ${browser} Cookies：库里 ${rows.length} 条相关 Cookies，` +
+        `${failed} 条解不开（其中 v20 app-bound 加密 ${v20Failed} 条，主密钥解不了这种），` +
+        '降级原有方式；关掉浏览器或 Cookies 改「文件」导入');
+      return false;
+    }
     fs.writeFileSync(browserCookiesFile(), toNetscape(cookies), 'utf8');
     browserCookiesAt = Date.now();
     log(`已自行读取 ${browser} 登录 Cookies ${cookies.length} 条` +
-      (failed ? `（${failed} 条加密方式解不了，已跳过）` : ''));
+      (failed ? `（${failed} 条解不开已跳过，其中 v20 加密 ${v20Failed} 条）` : ''));
     return true;
   } catch (e) {
-    log('自行读取浏览器 Cookies 失败，降级原有方式：' + e.message);
+    log(`自行读取浏览器 Cookies 失败（卡在：${stage}）：${e.message}，降级原有方式`);
     return false;
   }
 }
@@ -825,7 +912,7 @@ function download(links, mode, limit, _opts = {}) {
     stopped = false;
     dlSawError = false; dlSkipped = false; dlLastError = ''; dlStartedAt = Date.now(); dlCompleted = false;
     dlStalled = false; dlMerging = false; dlLastActivity = Date.now();
-    downloadProc = spawn(p.ytDlp, args, { windowsHide: true });
+    downloadProc = spawn(p.ytDlp, args, { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
     // 卡死看门狗：90 秒没有任何输出（速度为 0/连接挂住）判定卡死，杀掉走自动重试；
     // 合并阶段本来就安静，阈值放宽到 300 秒，免得误杀大文件合并。
     if (dlWatchdog) clearInterval(dlWatchdog);

@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.10（Electron 版）
+# 浪驰下载器 v5.0.11（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.10.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.11.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + QuickJS，约 110MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -79,3 +79,8 @@ v5 之后的新版本在软件内在线更新。
 - 已下载过的链接再贴进来不拦截：自动移回「下载中」列表重新下载（绕过已下载记录）；同批完全相同链接仍自动去重；已在下载中列表的重复链接会切到该页签并高亮该条。
 - 已完成条目可点「重新下载」或右键「重新下载」，也可删除（以前删不掉会残留）。
 - 失败误标已完成修复：成功只认本次下载写出的新文件；跳过后又报错不算跳过；没下到文件不算完成；界面不再抢先标已完成。
+
+## v5.0.11 机器人验证/Cookie 修复
+
+- PO Token：集成 bgutil-ytdlp-pot-provider 插件+生成脚本（首次运行自动下载约 14MB，脚本用 Electron 自带 Node 跑），YouTube 下载/解析自动带 PO Token 过机器人验证，不依赖登录。
+- Chrome/Edge Cookie 复制加强：PowerShell 共享读复制锁库，失败再试 esentutl 卷影复制；日志写清卡在哪一步（复制/DPAPI/v20 解不开计数）；多 Profile 取最新库。
