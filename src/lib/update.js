@@ -101,13 +101,20 @@ function parseRelease(json, currentVersion) {
 
 // A zip entry is safe to write under the app dir only when it is a
 // relative posix path with no drive letter, no backslashes, and no
-// ".." segment.
+// ".." segment. Directory entries ("renderer/") are allowed: many
+// zip writers emit them, and they only create a folder under appDir.
 function isSafeEntryName(name) {
   if (!name || typeof name !== 'string') return false;
   if (name.includes('\\') || name.includes('\0')) return false;
   if (name.startsWith('/') || /^[A-Za-z]:/.test(name)) return false;
-  const parts = name.split('/');
-  return parts.every((p) => p !== '..' && p !== '');
+  const trimmed = name.endsWith('/') ? name.slice(0, -1) : name;
+  if (!trimmed) return false;
+  const parts = trimmed.split('/');
+  return parts.every((p) => p !== '..' && p !== '.' && p !== '');
+}
+
+function isDirectoryEntry(name) {
+  return typeof name === 'string' && name.endsWith('/');
 }
 
 // Validate parsed zip entries as an app update for `expectedVersion`:
@@ -171,11 +178,16 @@ function applyUpdate(entries, appDir, backupDir) {
   }
   try {
     for (const e of entries) {
-      const dest = path.join(appDir, ...e.name.split('/'));
+      const clean = isDirectoryEntry(e.name) ? e.name.slice(0, -1) : e.name;
+      const dest = path.join(appDir, ...clean.split('/'));
       // Belt and braces on top of isSafeEntryName.
       const rel = path.relative(appDir, dest);
       if (rel.startsWith('..') || path.isAbsolute(rel)) {
         throw new Error(`不安全的路径：${e.name}`);
+      }
+      if (isDirectoryEntry(e.name)) {
+        fs.mkdirSync(dest, { recursive: true });
+        continue;
       }
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, e.data);
