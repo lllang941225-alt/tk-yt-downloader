@@ -3,7 +3,7 @@
 // 功能对齐 PowerShell 版 v4.1.2：双模式（链接下载/主页批量）、提取预览、
 // 浏览量+时间筛选、勾选下载、逐条进度、保存文件夹、清晰度/格式/分片并发、
 // 代理、Cookies 浏览器（默认不用）、更新内核、在线更新。
-// 引擎 yt-dlp/ffmpeg/deno 首次运行自动下载到 userData/bin；
+// 引擎 yt-dlp/ffmpeg/QuickJS 首次运行自动下载到 userData/bin（deno 旧装保留作备选）；
 // 老版 config.txt/archive.txt/bin 若在程序目录旁存在则兼容读取。
 const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, clipboard, nativeImage, session, net: electronNet } = require('electron');
 const { spawn } = require('child_process');
@@ -124,7 +124,7 @@ function send(channel, data) {
 function status(text) { send('status', text); }
 function log(text) { send('log', text); }
 
-// ---------- engine (yt-dlp / ffmpeg / deno) ----------
+// ---------- engine (yt-dlp / ffmpeg / QuickJS) ----------
 function enginePaths() {
   const legacyBin = path.join(exeDir, 'bin');
   const pick = (name) => {
@@ -138,6 +138,7 @@ function enginePaths() {
     ytDlp: pick('yt-dlp.exe'),
     ffmpeg: pick('ffmpeg.exe'),
     deno: pick('deno.exe'),
+    qjs: pick('qjs.exe'),
     bin: binDir(),
   };
 }
@@ -193,13 +194,13 @@ async function ensureEngine() {
     }
     fs.rmSync(zip, { force: true });
   }
-  if (!fs.existsSync(p.deno)) {
-    status('首次运行：正在下载 deno（YouTube 解析用）...');
-    const zip = path.join(binDir(), 'deno.zip');
-    fs.writeFileSync(zip, await fetchBuffer(
-      'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip', 600000));
-    await expandZip(zip, binDir());
-    fs.rmSync(zip, { force: true });
+  // JS 运行时用 QuickJS-NG（qjs.exe 约 3MB，yt-dlp EJS 官方支持）代替 deno（约 40MB）：
+  // 实测能解 YouTube JS 验证，速度比 deno 慢一些但引擎体积小很多。
+  // 老用户已装的 deno 保留作备选，不再新下载。
+  if (!fs.existsSync(p.qjs) && !fs.existsSync(p.deno)) {
+    status('首次运行：正在下载 QuickJS（YouTube 解析用，约 3MB）...');
+    fs.writeFileSync(path.join(binDir(), 'qjs.exe'),
+      await fetchBuffer('https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-windows-x86_64.exe', 300000));
   }
   status('就绪');
   return enginePaths();
@@ -220,14 +221,18 @@ function hasSourceCookies() {
 function commonArgs(withCookies = true, opts = {}) {
   const p = enginePaths();
   const args = [];
-  if (fs.existsSync(p.deno)) args.push('--js-runtimes', `deno:${p.deno}`);
+  if (fs.existsSync(p.qjs)) args.push('--js-runtimes', `quickjs:${p.qjs}`);
+  if (fs.existsSync(p.deno)) args.push('--js-runtimes', `deno:${p.deno}`); // 旧装备选
   if (settings.proxy && settings.proxy.trim()) args.push('--proxy', settings.proxy.trim());
   if (withCookies && opts.useSourceCookies && hasSourceCookies()) {
     // 右键「打开源网页并重试」抓的访客 cookies，优先用它（过机器人验证/刷新状态）
     args.push('--cookies', sourceCookiesFile());
   } else if (withCookies && hasCookies()) {
     if (settings.cookiesBrowser === 'file') args.push('--cookies', settings.cookiesFile);
-    else args.push('--cookies-from-browser', settings.cookiesBrowser);
+    else if ((settings.cookiesBrowser === 'chrome' || settings.cookiesBrowser === 'edge') &&
+             fs.existsSync(browserCookiesFile())) {
+      args.push('--cookies', browserCookiesFile()); // 自行解密的，不怕 Chrome 锁库
+    } else args.push('--cookies-from-browser', settings.cookiesBrowser);
   }
   return args;
 }
@@ -368,10 +373,28 @@ const FAST_ARGS = ['--extractor-args', 'youtube:player_client=android_vr', '--no
 const NET_ARGS = ['--socket-timeout', '15', '--retries', '2', '--extractor-retries', '2'];
 const EXTRACT_TIMEOUT_MS = 60000; // 单条解析总预算 60 秒，超时杀进程走自动重试
 
+// 提取只抽需要的字段（借 CR delegate 思路自己实现）：--print 逐字段 JSON，
+    // 输出几百字节，不再全量 -J（几百 KB 含全部格式）。主页批量仍走 flat-playlist。
+const FIELD_PRINTS = ['id', 'title', 'uploader', 'channel', 'duration', 'view_count',
+  'upload_date', 'timestamp', 'thumbnail', 'webpage_url', 'extractor_key',
+  'width', 'height', 'filesize_approx'];
+const fieldPrintArgs = () => FIELD_PRINTS.flatMap((f) => ['-O', `%(${f})j`]);
 async function extractOne(url, args, timeoutMs, registerJob = true) {
   const { out, err, timedOut } = await runYtDlp(args, registerJob ? url : null, timeoutMs);
-  try { return { parsed: JSON.parse(out), err, timedOut }; }
-  catch { return { parsed: null, err, timedOut }; }
+  const text = out.trim();
+  try { return { parsed: JSON.parse(text), err, timedOut }; } catch { /* 字段模式 */ }
+  try {
+    const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '');
+    if (lines.length < 2) return { parsed: null, err, timedOut };
+    const obj = {};
+    FIELD_PRINTS.forEach((f, i) => {
+      try { obj[f] = JSON.parse(lines[i]); } catch { obj[f] = null; }
+      if (obj[f] === 'NA') obj[f] = null;
+    });
+    if (!obj.id && !obj.title) return { parsed: null, err, timedOut };
+    obj.extractor = obj.extractor_key;
+    return { parsed: obj, err, timedOut };
+  } catch { return { parsed: null, err, timedOut }; }
 }
 const isCancelled = (url) => !!(extractJobs.get(url) || {}).cancelled;
 
@@ -518,8 +541,148 @@ function markAlreadyDownloaded(rows) {
   return rows;
 }
 
+// TikTok 直连页面解析提速（自己实现，不抄任何解析器）：抓视频页 HTML，
+    // 解析页面内嵌的 rehydration JSON 拿标题/作者/时长/播放量/封面，
+    // 成功就不用等 yt-dlp；失败自动回退 yt-dlp 提取链。下载仍走 yt-dlp。
+function parseTiktokHtml(html, url) {
+  const m = html.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/)
+    || html.match(/<script[^>]*id="SIGI_STATE"[^>]*>([\s\S]*?)<\/script>/);
+  if (!m) return null;
+  let data;
+  try { data = JSON.parse(m[1]); } catch { return null; }
+  const scope = data.__DEFAULT_SCOPE__ || data;
+  const detail = scope['webapp.video-detail'] || {};
+  const item = (detail.itemInfo && detail.itemInfo.itemStruct)
+    || (scope.ItemModule && Object.values(scope.ItemModule)[0]);
+  if (!item || !item.id) return null;
+  const author = item.author || {};
+  const video = item.video || {};
+  const stats = item.stats || item.statsV2 || {};
+  return {
+    id: String(item.id),
+    title: item.desc || '(无标题)',
+    uploader: author.nickname || author.uniqueId || '-',
+    channel: author.uniqueId || '',
+    duration: typeof video.duration === 'number' ? video.duration : null,
+    view_count: Number(stats.playCount) || null,
+    timestamp: Number(item.createTime) || null,
+    thumbnail: video.cover || video.originCover || '',
+    webpage_url: url,
+    extractor_key: 'TikTok',
+    width: video.width || null,
+    height: video.height || null,
+  };
+}
+async function extractTiktokDirect(url) {
+  if (!/tiktok\.com\/.*\/video\/\d+/.test(url)) return null;
+  try {
+    const res = await electronNet.fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+          '(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return null;
+    return parseTiktokHtml(await res.text(), url);
+  } catch { return null; }
+}
+
+// Chrome/Edge Cookie 自行复制解密（借思路自己实现）：共享读复制 Cookies 数据库
+// + DPAPI 解主密钥 + AES-256-GCM 解 v10 cookie，写成 cookies.txt 用。
+// Chrome 开着锁库也不怕；app-bound v20 能解多少算多少，失败降级原有链。
+const browserCookiesFile = () => path.join(userData(), 'cookies-browser.txt');
+let browserCookiesAt = 0;
+function decryptCookieValue(buf, key) {
+  const crypto = require('crypto');
+  if (!buf || !buf.length) return '';
+  const prefix = buf.slice(0, 3).toString('latin1');
+  if (prefix !== 'v10' && prefix !== 'v20') return buf.toString('utf8');
+  const nonce = buf.slice(3, 15);
+  const cipher = buf.slice(15, buf.length - 16);
+  const tag = buf.slice(buf.length - 16);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(cipher), decipher.final()]).toString('utf8');
+}
+function dpapiUnprotect(base64) {
+  return new Promise((resolve, reject) => {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+      'Add-Type -AssemblyName System.Security; ' +
+      '$b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); ' +
+      '$o=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,' +
+      '[System.Security.Cryptography.DataProtectionScope]::CurrentUser); ' +
+      '[Console]::Out.Write([Convert]::ToBase64String($o))'],
+      { windowsHide: true });
+    let out = ''; let err = '';
+    ps.stdout.on('data', (d) => { out += d; });
+    ps.stderr.on('data', (d) => { err += d; });
+    ps.on('error', reject);
+    ps.on('close', (code) => code === 0 && out.trim()
+      ? resolve(Buffer.from(out.trim(), 'base64'))
+      : reject(new Error(err || 'DPAPI 解密失败')));
+    ps.stdin.end(base64);
+  });
+}
+async function prepareBrowserCookies() {
+  if (process.platform !== 'win32') return false;
+  const browser = settings.cookiesBrowser;
+  if (browser !== 'chrome' && browser !== 'edge') return false;
+  if (Date.now() - browserCookiesAt < 10 * 60 * 1000 &&
+      fs.existsSync(browserCookiesFile())) return true;
+  try {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const userDataDir = browser === 'chrome'
+      ? path.join(localAppData, 'Google', 'Chrome', 'User Data')
+      : path.join(localAppData, 'Microsoft', 'Edge', 'User Data');
+    const localState = JSON.parse(
+      fs.readFileSync(path.join(userDataDir, 'Local State'), 'utf8'));
+    const encKey = Buffer.from(localState.os_crypt.encrypted_key, 'base64');
+    const key = await dpapiUnprotect(encKey.slice(5).toString('base64')); // 去 DPAPI 前缀
+    const dbSrc = path.join(userDataDir, 'Default', 'Network', 'Cookies');
+    const dbCopy = path.join(userData(), 'cookies-db-copy.sqlite');
+    fs.mkdirSync(userData(), { recursive: true });
+    let dbPath = dbSrc;
+    try { fs.copyFileSync(dbSrc, dbCopy); dbPath = dbCopy; } catch { /* 共享读直开原库 */ }
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db.prepare(
+      "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly " +
+      "FROM cookies WHERE host_key LIKE '%youtube.com' OR host_key LIKE '%google.com' " +
+      "OR host_key LIKE '%tiktok.com'").all();
+    db.close();
+    const cookies = [];
+    let failed = 0;
+    for (const r of rows) {
+      try {
+        const value = r.encrypted_value && r.encrypted_value.length
+          ? decryptCookieValue(Buffer.from(r.encrypted_value), key)
+          : (r.value || '');
+        if (!value) continue;
+        cookies.push({
+          domain: r.host_key, name: r.name, value, path: r.path || '/',
+          secure: !!r.is_secure, httpOnly: !!r.is_httponly,
+          // Chrome 时间戳是 1601 年起微秒，换算 Unix 秒
+          expirationDate: r.expires_utc ? Math.floor(r.expires_utc / 1e6 - 11644473600) : 0,
+        });
+      } catch { failed++; } // v20 app-bound 等解不了的跳过，能解多少算多少
+    }
+    if (!cookies.length) return false;
+    fs.writeFileSync(browserCookiesFile(), toNetscape(cookies), 'utf8');
+    browserCookiesAt = Date.now();
+    log(`已自行读取 ${browser} 登录 Cookies ${cookies.length} 条` +
+      (failed ? `（${failed} 条加密方式解不了，已跳过）` : ''));
+    return true;
+  } catch (e) {
+    log('自行读取浏览器 Cookies 失败，降级原有方式：' + e.message);
+    return false;
+  }
+}
+
 async function extract(urls, limit, mode, force, opts = {}) {
   await ensureEngine();
+  await prepareBrowserCookies();
   urls = dedupeUrls(urls); // 同一批重复链接自动去重，只留一条
   const key = `${mode}|${limit}|${urls.join('\n')}`;
   const hit = extractCache.get(key);
@@ -545,9 +708,22 @@ async function extract(urls, limit, mode, force, opts = {}) {
         send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
         continue;
       }
+      if (mode !== 'home' && !opts.useSourceCookies) {
+        const direct = await extractTiktokDirect(url);
+        if (direct && !isCancelled(url)) {
+          done++;
+          const r = markAlreadyDownloaded(dedupeRows(cleanFastRows(toRows(direct, url))));
+          rows.push(...r);
+          urlCache.set(ukey, { rows: r, at: Date.now() });
+          send('extract:row', { sourceUrl: url, rows: r });
+          send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
+          r.forEach((row) => prefetchInfo(row.url));
+          continue;
+        }
+      }
       const base = mode === 'home'
         ? ['-J', '--flat-playlist', '--no-warnings', '--ignore-errors', '--playlist-end', String(limit), ...NET_ARGS]
-        : ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
+        : [...fieldPrintArgs(), '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
       const { parsed, err, cancelled, cookieBlocked } = await extractWithFallback(url, base, mode !== 'home', opts);
       done++;
       send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
@@ -582,7 +758,7 @@ async function enrichRows(rows) {
       if (seq !== enrichSeq) return;
       const row = queue.shift();
       const { parsed } = await extractWithFallback(row.url,
-        ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS], true);
+        [...fieldPrintArgs(), '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS], true);
       if (!parsed || seq !== enrichSeq) continue;
       const full = toRows(parsed, row.url)[0];
       if (!full) continue;
@@ -610,7 +786,8 @@ function download(links, mode, limit, _opts = {}) {
     try { p = await ensureEngine(); } catch (e) {
       return resolve({ ok: false, error: `引擎下载失败：${e.message}。请确认 v2rayN 开着（TUN 模式）能连 GitHub。` });
     }
-      fs.mkdirSync(settings.outputDir, { recursive: true });
+      await prepareBrowserCookies();
+    fs.mkdirSync(settings.outputDir, { recursive: true });
     const batchFile = path.join(userData(), 'links_gui.txt');
     fs.writeFileSync(batchFile, links.join('\n'), 'utf8');
     const height = settings.maxHeight || '1080';
