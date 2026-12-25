@@ -16,6 +16,9 @@ let win = null;
 let settings = null;
 let downloadProc = null;
 let lastDestination = null;
+let dlSawError = false;
+let dlSkipped = false;
+let dlLastError = '';
 let stopped = false;
 let pendingUpdate = null;
 let updateBusy = false;
@@ -38,6 +41,9 @@ function defaultSettings() {
     proxy: '',
     cookiesBrowser: 'chrome', // 默认固定 chrome
     autoUpdate: true,
+    retryEnabled: true, // 下载/解析失败自动重试
+    retryIntervalSec: 5, // 重试间隔（秒）
+    retryMax: 3, // 最多重试次数，0=不限（慎用）
     theme: 'macos',
     mode: 'link',
     limit: 50,
@@ -338,11 +344,12 @@ async function prefetchInfo(url) {
   } catch { /* 预取失败不影响下载，下载时正常解析 */ }
 }
 
-async function extract(urls, limit, mode) {
+async function extract(urls, limit, mode, force) {
   await ensureEngine();
   const key = `${mode}|${limit}|${urls.join('\n')}`;
   const hit = extractCache.get(key);
-  if (hit && Date.now() - hit.at < 10 * 60 * 1000) {
+  // force=自动重试时绕过缓存，真去重新解析（不然重试只会秒回同样的失败）
+  if (!force && hit && Date.now() - hit.at < 10 * 60 * 1000) {
     return { rows: hit.rows, errors: hit.errors, cached: true };
   }
   for (const u of urls) extractJobs.set(u, { cancelled: false });
@@ -356,7 +363,7 @@ async function extract(urls, limit, mode) {
       if (isCancelled(url)) { done++; continue; }
       const ukey = `${mode}|${limit}|${url}`;
       const uhit = urlCache.get(ukey);
-      if (uhit && Date.now() - uhit.at < 10 * 60 * 1000) {
+      if (!force && uhit && Date.now() - uhit.at < 10 * 60 * 1000) {
         rows.push(...uhit.rows);
         send('extract:row', { sourceUrl: url, rows: uhit.rows });
         done++;
@@ -444,6 +451,7 @@ function download(links, mode, limit) {
       '-o', path.join(settings.outputDir, '%(uploader)s - %(title).80B [%(id)s].%(ext)s'),
       '--embed-thumbnail',
       '--concurrent-fragments', String(settings.fragments || 8),
+      '--continue', // 断点续传：失败重试复用 .part 进度文件，不从头下
       '--retries', '10', '--fragment-retries', '10', '--ignore-errors',
       '--download-archive', archiveFile(),
       '--no-mtime', '--progress', '--newline',
@@ -456,6 +464,7 @@ function download(links, mode, limit) {
     log(`==== 开始下载 ${links.length} 条 ====`);
     status('下载中...');
     stopped = false;
+    dlSawError = false; dlSkipped = false; dlLastError = '';
     downloadProc = spawn(p.ytDlp, args, { windowsHide: true });
     let buf = '';
     const onData = (d) => {
@@ -500,10 +509,16 @@ function download(links, mode, limit) {
         } catch { /* ignore */ }
       }
       lastDestination = null;
+      // 失败判定：退出码非 0，或出现 ERROR 且没下到文件（已下过跳过不算失败）。
+      // 手动停止（暂停/删除）不算失败，不触发自动重试。
+      const failed = !stopped && !dlSkipped &&
+        (code !== 0 || (dlSawError && !fileInfo));
       if (stopped) { status('已停止'); log('==== 已停止 ===='); }
+      else if (failed) { status('下载失败'); log('==== 下载失败 ===='); }
       else { status(`完成。文件在 ${settings.outputDir}`); log('==== 完成 ===='); }
-      send('download:done', { stopped, fileInfo });
-      resolve({ ok: true });
+      const error = failed ? friendlyError(dlLastError) : null;
+      send('download:done', { stopped, fileInfo, error });
+      resolve(failed ? { ok: false, error } : { ok: true });
     });
   });
 }
@@ -525,8 +540,11 @@ function handleDlLine(line) {
     send('download:progress', { pct: m[1], speed: m[3], eta: m[4] });
     return;
   }
-  if (/has already been downloaded/.test(line)) { send('download:skipped'); log(line); return; }
-  if (/ERROR/.test(line)) { send('download:error-line', line); log(line); return; }
+  if (/has already been downloaded/.test(line)) { dlSkipped = true; send('download:skipped'); log(line); return; }
+  if (/ERROR/.test(line)) {
+    dlSawError = true; dlLastError = line;
+    send('download:error-line', line); log(line); return;
+  }
   log(line);
 }
 
@@ -654,8 +672,8 @@ ipcMain.handle('folder:open', () => {
   fs.mkdirSync(settings.outputDir, { recursive: true });
   shell.openPath(settings.outputDir);
 });
-ipcMain.handle('extract', async (_e, { urls, limit, mode }) => {
-  try { return { ok: true, ...(await extract(urls, limit || 50, mode || 'link')) }; }
+ipcMain.handle('extract', async (_e, { urls, limit, mode, force }) => {
+  try { return { ok: true, ...(await extract(urls, limit || 50, mode || 'link', !!force)) }; }
   catch (e) { return { ok: false, error: `引擎下载失败：${e.message}。请确认 v2rayN 开着（TUN 模式）能连 GitHub。` }; }
 });
 ipcMain.handle('download:start', (_e, { links, mode, limit }) => download(links, mode, limit));

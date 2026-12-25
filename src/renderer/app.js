@@ -63,6 +63,10 @@ function collectSettings() {
     proxy: $('txtProxy').value.trim(),
     cookiesBrowser: $('cmbCookies').value,
     autoUpdate: $('chkAutoUpdate').checked,
+    retryEnabled: $('chkRetry').checked,
+    retryIntervalSec: Math.max(1, Math.min(600, Number($('numRetryInterval').value) || 5)),
+    retryMax: Math.max(0, Math.min(99,
+      $('numRetryMax').value === '' ? 3 : Math.floor(Number($('numRetryMax').value) || 0))),
     watchClipboard: $('chkClipboard').checked,
     mode, limit: Math.max(1, Math.min(200, Number($('numLimit').value) || 50)),
     links: $('txtLinks').value,
@@ -97,6 +101,56 @@ function setMode(m) {
 
 const STATE_TEXT = { parsing: '解析中', waiting: '待下载', downloading: '下载中',
   paused: '已暂停', done: '已完成', failed: '失败', skipped: '已下过' };
+
+// ---- 失败自动重试（下载+解析，间隔/次数走设置；暂停/取消/删除不重试）----
+function retryCfg() {
+  const s = collectSettings();
+  return { enabled: s.retryEnabled, interval: s.retryIntervalSec, max: s.retryMax };
+}
+function clearRetryTimer(t) {
+  if (t.retryTimer) { clearInterval(t.retryTimer); t.retryTimer = null; }
+  t.retryCountdown = 0;
+}
+// kind: 'download' | 'parse'。返回是否已排上自动重试。
+function scheduleRetry(t, kind) {
+  clearRetryTimer(t);
+  const cfg = retryCfg();
+  t.retryCount = t.retryCount || 0;
+  if (!cfg.enabled) return false;
+  if (cfg.max > 0 && t.retryCount >= cfg.max) {
+    writeLog(`已重试 ${t.retryCount} 次仍失败，不再自动重试：${t.title}`);
+    return false;
+  }
+  t.state = 'failed';
+  t.retryKind = kind;
+  t.retryCountdown = cfg.interval;
+  writeLog(`失败，${cfg.interval} 秒后第 ${t.retryCount + 1} 次重试：${t.title}`);
+  t.retryTimer = setInterval(() => {
+    if (!tasks.includes(t)) { clearRetryTimer(t); return; }
+    t.retryCountdown--;
+    if (t.retryCountdown <= 0) { fireRetry(t); return; }
+    renderTasks();
+  }, 1000);
+  renderTasks();
+  return true;
+}
+function fireRetry(t) {
+  clearRetryTimer(t);
+  t.retryCount = (t.retryCount || 0) + 1;
+  writeLog(`第 ${t.retryCount} 次重试：${t.title}`);
+  if (t.retryKind === 'parse') {
+    doExtract([t.url], { force: true });
+  } else {
+    t.state = 'waiting'; // 下载重试复用 .part 断点续传（主进程 --continue）
+    renderTasks();
+    runQueue();
+  }
+}
+function cancelRetry(t, toState) {
+  clearRetryTimer(t);
+  t.state = toState || 'failed';
+  renderTasks();
+}
 function qualityBadge(t) {
   const cap = Number($('cmbQuality').value) || 1080;
   const h = t.height ? Math.min(t.height, cap) : (cap >= 9999 ? null : cap);
@@ -140,17 +194,23 @@ function renderTasks() {
       const sub = tab === 'done'
         ? `${esc(t.author)} · ${fmtDuration(t.duration)} · ${fmtSize(size)} · ${fmt}${res ? ' · ' + res : ''} · ${esc(t.platform)}`
         : `${esc(t.author)} · ${fmtDuration(t.duration)} · 浏览 ${fmtViews(t.views)} · ${esc(t.uploadDate || '-')} · ${esc(t.platform)}`;
+      const counting = t.state === 'failed' && t.retryCountdown > 0;
       const stText = t.state === 'downloading'
         ? `${t.stage || '解析中'}${t.pct ? ' ' + t.pct + '%' : ''}${t.speed ? ' · ' + t.speed : ''}${t.eta ? ' · 剩余 ' + t.eta : ''}`
-        : STATE_TEXT[t.state];
+        : counting
+          ? `失败，${t.retryCountdown} 秒后第 ${(t.retryCount || 0) + 1} 次重试`
+          : STATE_TEXT[t.state];
       const del = `<button class="icon-btn" data-act="delete" data-url="${esc(t.url)}" title="删除">🗑</button>`;
       const act = t.state === 'parsing'
         ? `<button class="icon-btn" data-act="cancel-parse" data-url="${esc(t.url)}" title="取消解析">✕ 取消</button>`
-        : t.state === 'downloading'
-          ? `<button class="icon-btn" data-act="pause" data-url="${esc(t.url)}" title="暂停">⏸</button>${del}`
-          : (t.state === 'paused' || t.state === 'failed')
-            ? `<button class="icon-btn" data-act="resume" data-url="${esc(t.url)}" title="继续">▶</button>${del}`
-            : t.state === 'waiting' ? del : '';
+        : counting
+          ? `<button class="icon-btn" data-act="retry-now" data-url="${esc(t.url)}" title="立即重试">▶ 立即重试</button>` +
+            `<button class="icon-btn" data-act="cancel-retry" data-url="${esc(t.url)}" title="取消自动重试">✕</button>${del}`
+          : t.state === 'downloading'
+            ? `<button class="icon-btn" data-act="pause" data-url="${esc(t.url)}" title="暂停">⏸</button>${del}`
+            : (t.state === 'paused' || t.state === 'failed')
+              ? `<button class="icon-btn" data-act="resume" data-url="${esc(t.url)}" title="继续">▶</button>${del}`
+              : t.state === 'waiting' ? del : '';
       return `<div class="item">
         <input type="checkbox" data-check="${esc(t.url)}" ${t.checked !== false ? 'checked' : ''}>
         ${t.thumb ? `<img class="thumb" src="${esc(t.thumb)}" loading="lazy" onerror="this.style.visibility='hidden'">` : '<div class="thumb" style="width:84px;height:48px"></div>'}
@@ -175,12 +235,17 @@ function renderTasks() {
         const t = tasks.find((x) => x.url === b.dataset.url);
         if (!t) return;
         if (b.dataset.act === 'pause') pauseTask(t);
-        else if (b.dataset.act === 'cancel-parse') {
+        else if (b.dataset.act === 'retry-now') fireRetry(t);
+        else if (b.dataset.act === 'cancel-retry') {
+          cancelRetry(t);
+          writeLog('已取消自动重试：' + t.title);
+        } else if (b.dataset.act === 'cancel-parse') {
           window.api.cancelExtract(t.url);
           tasks = tasks.filter((x) => x !== t);
           writeLog('已取消解析：' + t.url);
           renderTasks();
         } else if (b.dataset.act === 'delete') {
+          clearRetryTimer(t); // 删除的不重试
           if (t === currentTask && t.state === 'downloading') {
             deleteRequested = true;
             window.api.stopDownload();
@@ -188,7 +253,12 @@ function renderTasks() {
           tasks = tasks.filter((x) => x !== t);
           persistDone();
           renderTasks();
-        } else { t.state = 'waiting'; renderTasks(); runQueue(); }
+        } else { // 手动继续：重试次数清零重新算
+          clearRetryTimer(t);
+          t.retryCount = 0;
+          if (t.retryKind === 'parse' && t.state === 'failed') doExtract([t.url], { force: true });
+          else { t.state = 'waiting'; renderTasks(); runQueue(); }
+        }
       });
     });
   }
@@ -204,7 +274,7 @@ function updateSelBtn() {
 function persistDone() {
   try {
     const done = tasks.filter((t) => t.state === 'done' || t.state === 'skipped')
-      .slice(-200).map((t) => ({ ...t, pct: 100 }));
+      .slice(-200).map((t) => ({ ...t, pct: 100, retryTimer: null, retryCountdown: 0 }));
     localStorage.setItem('langchi-done', JSON.stringify(done));
   } catch { /* ignore */ }
 }
@@ -217,7 +287,10 @@ function restoreDone() {
 function upsertTasks(rows, state) {
   for (const r of rows) {
     const old = tasks.find((t) => t.url === r.url);
-    if (old) Object.assign(old, r, { state: old.state === 'done' ? 'done' : state });
+    if (old) {
+      if (state !== 'failed') clearRetryTimer(old);
+      Object.assign(old, r, { state: old.state === 'done' ? 'done' : state });
+    }
     else tasks.push({ ...r, state, pct: 0, checked: true });
   }
   renderTasks();
@@ -237,13 +310,15 @@ async function runQueue() {
     next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
     renderTasks();
     const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link', Number($('numLimit').value) || 50);
-    if (deleteRequested) { /* 已删除，不回写状态 */ }
-    else if (pauseRequested) next.state = 'paused';
+    if (deleteRequested) { /* 已删除，不回写状态、不重试 */ }
+    else if (pauseRequested) next.state = 'paused'; // 手动暂停不重试
     else if (!r.ok) {
       next.state = 'failed';
       if (r.error) writeLog('下载失败：' + r.error);
+      scheduleRetry(next, 'download');
     } else if (next.state === 'downloading') {
       next.state = 'done'; next.pct = 100;
+      next.retryCount = 0;
     }
     currentTask = null;
     persistDone();
@@ -263,7 +338,7 @@ function pauseTask(t) {
   }
 }
 
-async function doExtract(urlsArg) {
+async function doExtract(urlsArg, opts) {
   const urls = urlsArg || extractUrls($('txtLinks').value);
   if (!urls.length) { alert('先把视频链接贴进上面的框里，一行一条。'); return; }
   await save(collectSettings());
@@ -278,13 +353,27 @@ async function doExtract(urlsArg) {
   const tick = setInterval(() => {
     setStatus(`正在解析 ${urls.length} 条链接... 已用 ${Math.round((Date.now() - t0) / 1000)} 秒`);
   }, 500);
-  const r = await window.api.extract(urls, limit, mode);
+  const r = await window.api.extract(urls, limit, mode, !!(opts && opts.force));
   clearInterval(tick);
   $('btnExtract').disabled = false;
   $('btnExtract').textContent = '提 取';
-  // 清掉没解析出结果的占位
+  if (!r.ok) {
+    // 引擎等整体失败：占位条目转失败并排自动重试，排上了就不弹窗打扰
+    let scheduled = false;
+    for (const t of tasks.filter((x) => x.state === 'parsing' && urls.includes(x.url))) {
+      scheduled = scheduleRetry(t, 'parse') || scheduled;
+    }
+    tasks = tasks.filter((t) => t.state !== 'parsing');
+    renderTasks(); setStatus('就绪');
+    if (!scheduled) alert(r.error);
+    return;
+  }
+  // 解析成功的链接清零重试次数；失败的已由 extract:error 转失败+排重试
+  for (const row of r.rows) {
+    const t = tasks.find((x) => x.url === row.url);
+    if (t) t.retryCount = 0;
+  }
   tasks = tasks.filter((t) => t.state !== 'parsing');
-  if (!r.ok) { renderTasks(); setStatus('就绪'); alert(r.error); return; }
   upsertTasks(r.rows, 'waiting');
   (r.errors || []).forEach((e) => writeLog('提取失败：' + e));
   if (r.rows.length) {
@@ -292,8 +381,9 @@ async function doExtract(urlsArg) {
     writeLog(`==== 提取完成：${r.rows.length} 条 ====`);
   } else {
     renderTasks();
-    setStatus('没提取到内容，看下面日志');
-    if (r.errors && r.errors.length) alert('提取失败：' + r.errors[0]);
+    const counting = tasks.some((t) => t.state === 'failed' && t.retryCountdown > 0);
+    setStatus(counting ? '解析失败，等待自动重试' : '没提取到内容，看下面日志');
+    if (!counting && r.errors && r.errors.length) alert('提取失败：' + r.errors[0]);
   }
 }
 
@@ -301,10 +391,14 @@ async function pasteUrl() {
   const text = await window.api.readClipboard();
   const urls = extractUrls(text);
   if (!urls.length) { alert('剪贴板里没有链接，先复制视频链接再点。'); return; }
-  const cur = $('txtLinks').value.trim();
-  $('txtLinks').value = (cur ? cur + '\n' : '') + urls.join('\n');
+  const box = $('txtLinks');
+  const cur = box.value;
+  // 填进输入框并自动换行，光标落到新行，可连续粘贴
+  box.value = (cur && !cur.endsWith('\n') ? cur + '\n' : cur) + urls.join('\n') + '\n';
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  box.scrollTop = box.scrollHeight;
   queueSave();
-  doExtract(urls);
 }
 
 let clipboardTimer = null;
@@ -344,6 +438,9 @@ async function init() {
   $('cmbCookies').value = settings.cookiesBrowser ?? 'chrome';
   $('txtProxy').value = settings.proxy || '';
   $('chkAutoUpdate').checked = settings.autoUpdate !== false;
+  $('chkRetry').checked = settings.retryEnabled !== false;
+  $('numRetryInterval').value = settings.retryIntervalSec || 5;
+  $('numRetryMax').value = settings.retryMax ?? 3;
   $('chkClipboard').checked = !!settings.watchClipboard;
   $('numLimit').value = settings.limit || 50;
   if (settings.links) $('txtLinks').value = settings.links;
@@ -360,16 +457,34 @@ async function init() {
   $('tabDone').addEventListener('click', () => { tab = 'done'; renderTasks(); });
   $('txtSearch').addEventListener('input', renderTasks);
   $('btnPaste').addEventListener('click', pasteUrl);
+  $('txtLinks').addEventListener('paste', (e) => {
+    // 粘贴一条后自动换行，光标落到新行，连续粘贴不用手动按回车
+    const text = (e.clipboardData || window.clipboardData).getData('text');
+    if (!text) return;
+    e.preventDefault();
+    const box = $('txtLinks');
+    const insert = text.replace(/\s+$/, '') + '\n';
+    box.setRangeText(insert, box.selectionStart, box.selectionEnd, 'end');
+    box.scrollTop = box.scrollHeight;
+    queueSave();
+  });
   $('chkClipboard').addEventListener('change', () => {
     setClipboardWatch($('chkClipboard').checked); queueSave();
   });
   $('btnAllStart').addEventListener('click', async () => {
     await save(collectSettings());
-    tasks.forEach((t) => { if (t.state === 'paused' || t.state === 'failed') t.state = 'waiting'; });
+    tasks.forEach((t) => {
+      if (t.state === 'paused' || t.state === 'failed') {
+        clearRetryTimer(t); t.retryCount = 0; t.state = 'waiting';
+      }
+    });
     renderTasks(); runQueue();
   });
   $('btnAllPause').addEventListener('click', () => {
-    tasks.forEach((t) => { if (t.state === 'waiting') t.state = 'paused'; });
+    tasks.forEach((t) => {
+      if (t.state === 'waiting') t.state = 'paused';
+      if (t.retryCountdown > 0) cancelRetry(t, 'paused'); // 手动暂停不重试
+    });
     if (currentTask) pauseTask(currentTask);
     renderTasks();
   });
@@ -390,7 +505,10 @@ async function init() {
     renderTasks(); runQueue();
   });
   $('btnStop').addEventListener('click', () => {
-    tasks.forEach((t) => { if (t.state === 'waiting') t.state = 'paused'; });
+    tasks.forEach((t) => {
+      if (t.state === 'waiting') t.state = 'paused';
+      if (t.retryCountdown > 0) cancelRetry(t, 'paused');
+    });
     if (currentTask) pauseTask(currentTask);
     renderTasks();
   });
@@ -432,7 +550,8 @@ async function init() {
   $('btnDismissUpdate').addEventListener('click', () =>
     $('updateBanner').classList.remove('show'));
   for (const id of ['txtOut', 'cmbQuality', 'cmbFormat', 'numFrag', 'cmbCookies',
-                    'txtProxy', 'chkAutoUpdate', 'numLimit', 'txtLinks']) {
+                    'txtProxy', 'chkAutoUpdate', 'chkRetry', 'numRetryInterval',
+                    'numRetryMax', 'numLimit', 'txtLinks']) {
     $(id).addEventListener('change', queueSave);
     $(id).addEventListener('input', queueSave);
   }
@@ -462,19 +581,25 @@ async function init() {
     tasks = tasks.filter((t) => !(t.state === 'parsing' && t.url === sourceUrl));
     upsertTasks(rows, 'waiting');
   });
-  window.api.on('extract:error', ({ sourceUrl }) => {
-    tasks = tasks.filter((t) => !(t.state === 'parsing' && t.url === sourceUrl));
+  window.api.on('extract:error', ({ sourceUrl, error }) => {
+    const t = tasks.find((x) => x.state === 'parsing' && x.url === sourceUrl);
+    if (t) {
+      // 解析失败同样自动重试（间隔/次数同设置）；关了重试或次数用完就留在失败状态
+      if (error) writeLog('解析失败：' + error);
+      if (!scheduleRetry(t, 'parse')) t.state = 'failed';
+    }
     renderTasks();
   });
   window.api.on('download:skipped', () => {
     if (currentTask) { currentTask.state = 'skipped'; currentTask.pct = 100; }
   });
   window.api.on('download:error-line', () => {
-    if (currentTask && !pauseRequested) currentTask.state = 'failed';
+    // 只记录，不立刻判失败（yt-dlp 内部重试可能救回来）；最终成败看主进程返回
+    if (currentTask) currentTask.sawError = true;
   });
-  window.api.on('download:done', ({ stopped, fileInfo }) => {
+  window.api.on('download:done', ({ stopped, fileInfo, error }) => {
     if (currentTask && fileInfo) currentTask.fileInfo = fileInfo;
-    if (currentTask && !stopped && currentTask.state === 'downloading') {
+    if (currentTask && !stopped && !error && currentTask.state === 'downloading') {
       currentTask.state = 'done'; currentTask.pct = 100;
     }
     persistDone();

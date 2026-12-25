@@ -38,6 +38,7 @@
     <div class="hint" id="extractHint">先点「提取」看标题/封面，确认没贴错再下；赶时间也可以直接下载</div>
     <textarea class="links" id="txtLinks" placeholder="把 TikTok / YouTube 链接贴到这里，一行一条"></textarea>
     <div class="row" style="margin-top:12px">
+      <button class="btn primary" id="btnPaste">+ 粘贴URL</button>
       <button class="btn primary" id="btnExtract">提 取</button>
       <button class="btn" id="btnDirect">直接下载</button>
       <button class="btn primary" id="btnDownloadSel" disabled>下载选中</button>
@@ -60,7 +61,6 @@
   </div>
   <div class="card">
     <div class="toolbar">
-      <button class="btn primary" id="btnPaste">+ 粘贴URL</button>
       <button class="btn" id="btnAllStart" title="全部开始">▶ 全部开始</button>
       <button class="btn" id="btnAllPause" title="全部暂停">⏸ 全部暂停</button>
       <div class="tabs">
@@ -102,7 +102,13 @@
       <div class="field"><label>代理</label>
         <input type="text" id="txtProxy" placeholder="开 TUN 留空"></div>
       <label class="switch-row"><input type="checkbox" id="chkAutoUpdate">自动检查更新</label>
+      <label class="switch-row"><input type="checkbox" id="chkRetry" checked>失败自动重试</label>
+      <div class="field"><label>重试间隔（秒）</label>
+        <input type="number" id="numRetryInterval" min="1" max="600" value="5"></div>
+      <div class="field"><label>最多重试次数（0=不限，慎用）</label>
+        <input type="number" id="numRetryMax" min="0" max="99" value="3"></div>
     </div>
+    <div class="hint" style="margin-top:10px">下载或解析失败后，隔上面秒数自动重试，下载接着已下的进度续传；手动暂停、取消、删除的不会重试。最多重试次数填 0 是不限次数，链接本身坏了会一直重试，慎用。</div>
     <div class="row" style="margin-top:14px">
       <button class="btn small" id="btnUpdateEngine">更新内核</button>
       <button class="btn small" id="btnCheckUpdate">检查更新</button>

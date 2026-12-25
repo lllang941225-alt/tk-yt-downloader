@@ -6,7 +6,7 @@ contextBridge.exposeInMainWorld('api', {
   saveSettings: (patch) => ipcRenderer.invoke('settings:save', patch),
   pickFolder: () => ipcRenderer.invoke('folder:pick'),
   openFolder: () => ipcRenderer.invoke('folder:open'),
-  extract: (urls, limit, mode) => ipcRenderer.invoke('extract', { urls, limit, mode }),
+  extract: (urls, limit, mode, force) => ipcRenderer.invoke('extract', { urls, limit, mode, force }),
   startDownload: (links, mode, limit) => ipcRenderer.invoke('download:start', { links, mode, limit }),
   stopDownload: () => ipcRenderer.invoke('download:stop'),
   cancelExtract: (url) => ipcRenderer.invoke('extract:cancel', url),
