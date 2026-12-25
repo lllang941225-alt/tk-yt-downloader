@@ -440,9 +440,29 @@ async function init() {
     persistDone();
     renderTasks();
   });
-  window.api.on('update:available', ({ version }) => {
+  let updateModalShown = false;
+  window.api.on('update:available', ({ version, notes }) => {
     $('updateText').textContent = `发现新版本 v${version}，设置和下载记录都会保留`;
     $('updateBanner').classList.add('show');
+    if (!updateModalShown) {
+      updateModalShown = true;
+      $('updateModalTitle').textContent = `发现新版本 v${version}`;
+      $('updateModalNotes').textContent = (notes || '修复问题，提升体验。') +
+        '\n\n更新只换程序文件，设置、下载记录和引擎都会保留。';
+      $('updateModal').classList.add('show');
+    }
+  });
+  $('btnUpdateLater').addEventListener('click', () =>
+    $('updateModal').classList.remove('show')); // 下次打开自动检查会再提醒
+  $('btnUpdateNow').addEventListener('click', async () => {
+    $('btnUpdateNow').disabled = true;
+    $('btnUpdateNow').textContent = '更新中...';
+    const r = await window.api.applyUpdate();
+    if (!r.ok) {
+      $('btnUpdateNow').disabled = false;
+      $('btnUpdateNow').textContent = '立即更新';
+      alert('更新失败：' + r.error);
+    }
   });
   window.api.on('update:progress', ({ phase }) => setStatus(phase));
   window.api.on('extract:progress', ({ done, total, elapsed }) => {

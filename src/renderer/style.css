@@ -308,3 +308,19 @@ input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); c
 .icon-btn { width:34px; height:34px; border-radius:50%; border:1px solid var(--border);
   background:var(--panel); cursor:pointer; font-size:13px; box-shadow:var(--card-shadow); }
 .icon-btn:hover { background:var(--hover); }
+
+/* update modal */
+.modal-mask { position:fixed; inset:0; background:rgba(0,0,0,.32); display:none;
+  place-items:center; z-index:50; backdrop-filter:blur(3px); }
+.modal-mask.show { display:grid; }
+.modal { width:420px; max-width:90vw; background:var(--panel); color:var(--text);
+  border:1px solid var(--border); border-radius:var(--radius-xl);
+  box-shadow:0 18px 50px var(--shadow); padding:26px 28px; text-align:center; }
+.modal-icon { width:52px; height:52px; margin:0 auto 12px; border-radius:50%;
+  background:var(--accent-grad); color:var(--on-accent); display:grid; place-items:center;
+  font-size:24px; font-weight:800; }
+.modal h2 { font-size:17px; margin-bottom:10px; }
+.modal-notes { color:var(--muted); font-size:12.5px; line-height:1.65; text-align:left;
+  max-height:180px; overflow-y:auto; white-space:pre-wrap; margin-bottom:20px;
+  background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-l); padding:11px 13px; }
+.modal-btns { display:flex; gap:10px; justify-content:center; }

@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.0（Electron 版）
+# 浪驰下载器 v5.0.1（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.0.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.1.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + deno，约 150MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
