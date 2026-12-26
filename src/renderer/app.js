@@ -13,9 +13,7 @@ let mode = 'link';
 let tasks = [];
 let tab = 'active';
 let queueRunning = false;
-let currentTask = null;
-let pauseRequested = false;
-let deleteRequested = false;
+const activeDownloads = new Set(); // 并发下载中的任务（v5.0.14）
 let lastClipboard = '';
 
 // 重复链接判定（v5.0.7）：同视频不同链接形式算同一条——
@@ -99,6 +97,20 @@ function dedupeUrls(urls) {
   }
   return { urls: out, dup };
 }
+// 主页模式：YouTube 频道根链接（@handle / channel / c / user）自动补 /videos，
+// 不然 flat-playlist 只返回标签页，列表里就是一整条频道链接（v5.0.14 修）。
+function normalizeHomeUrl(u) {
+  try {
+    const x = new URL(u);
+    if (!/(^|\.)youtube\.com$/.test(x.hostname)) return u;
+    const p = x.pathname.replace(/\/$/, '');
+    if (/^\/(@[^/]+|channel\/[^/]+|c\/[^/]+|user\/[^/]+)$/.test(p)) {
+      x.pathname = p + '/videos'; x.search = ''; x.hash = '';
+      return x.toString();
+    }
+    return u;
+  } catch { return u; }
+}
 function extractUrls(text) {
   if (!text) return [];
   const found = text.match(/https?:\/\/[^\s"'<>。；，、）】]+/g) || [];
@@ -141,6 +153,7 @@ function collectSettings() {
     maxHeight: $('cmbQuality').value,
     format: $('cmbFormat').value,
     fragments: Math.max(1, Math.min(16, Number($('numFrag').value) || 4)),
+    concurrentDownloads: Math.max(1, Math.min(10, Number($('numConcurrent').value) || 3)),
     proxy: $('txtProxy').value.trim(),
     cookiesBrowser: $('cmbCookies').value,
     cookiesFile: $('txtCookiesFile').value.trim(),
@@ -368,9 +381,9 @@ function redownloadTask(t) {
 }
 function deleteTask(t) {
   clearRetryTimer(t); // 删除的不重试
-  if (t === currentTask && t.state === 'downloading') {
-    deleteRequested = true;
-    window.api.stopDownload();
+  if (t.state === 'downloading') {
+    t.deleteRequested = true;
+    window.api.stopDownload(t.url);
   }
   tasks = tasks.filter((x) => x !== t);
   persistDone();
@@ -425,53 +438,54 @@ function upsertTasks(rows, state, opts = {}) {
   renderTasks();
   return { added, existing, skipped };
 }
-async function runQueue() {
-  if (queueRunning) return;
-  queueRunning = true;
-  updateSelBtn();
-  while (true) {
-    const next = tasks.find((t) => t.state === 'waiting');
-    if (!next) break;
-    currentTask = next;
-    next.state = 'downloading';
-    pauseRequested = false;
-    renderTasks();
-    deleteRequested = false;
-    next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
-    renderTasks();
-    const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link',
-      Number($('numLimit').value) || 50,
-      { useSourceCookies: !!next.useSourceCookies, forceRedownload: !!next.forceRedownload });
-    next.forceRedownload = false;
-    if (deleteRequested) { /* 已删除，不回写状态、不重试 */ }
-    else if (pauseRequested) next.state = 'paused'; // 手动暂停不重试
-    else if (r.skipped) {
-      // 已下载过：显示跳过，不是失败，不触发自动重试
-      next.state = 'skipped'; next.pct = 100; next.retryCount = 0;
-      writeLog('已下载过，跳过：' + next.title);
-    } else if (!r.ok) {
-      next.state = 'failed';
-      next.failReason = r.error || '';
-      if (r.error) writeLog('下载失败：' + r.error);
-      // Cookie 库被锁这类失败原样重试没用（关掉 Chrome 后手动继续）
-      if (r.noRetry) writeLog('不自动重试：关掉 Chrome 后点继续即可');
-      else scheduleRetry(next, 'download');
-    } else if (next.state === 'downloading') {
-      next.state = 'done'; next.pct = 100;
-      next.retryCount = 0;
-    }
-    currentTask = null;
-    persistDone();
-    renderTasks();
+function concurrentLimit() {
+  return Math.max(1, Math.min(10, Number($('numConcurrent').value) || settings.concurrentDownloads || 3));
+}
+async function downloadOne(next) {
+  activeDownloads.add(next);
+  next.state = 'downloading';
+  next.pauseRequested = false; next.deleteRequested = false;
+  next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
+  renderTasks();
+  const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link',
+    Number($('numLimit').value) || 50,
+    { useSourceCookies: !!next.useSourceCookies, forceRedownload: !!next.forceRedownload });
+  next.forceRedownload = false;
+  activeDownloads.delete(next);
+  if (next.deleteRequested) { /* 已删除，不回写状态、不重试 */ }
+  else if (next.pauseRequested) next.state = 'paused'; // 手动暂停不重试
+  else if (r.skipped) {
+    next.state = 'skipped'; next.pct = 100; next.retryCount = 0;
+    writeLog('已下载过，跳过：' + next.title);
+  } else if (!r.ok) {
+    next.state = 'failed';
+    next.failReason = r.error || '';
+    if (r.error) writeLog('下载失败：' + r.error);
+    if (r.noRetry) writeLog('不自动重试：关掉 Chrome 后点继续即可');
+    else scheduleRetry(next, 'download');
+  } else if (next.state === 'downloading') {
+    next.state = 'done'; next.pct = 100;
+    next.retryCount = 0;
   }
-  queueRunning = false;
+  persistDone();
+  renderTasks();
+  runQueue(); // 空出一个并发位，补下一条
+}
+function runQueue() {
+  const limit = concurrentLimit();
+  while (activeDownloads.size < limit) {
+    const next = tasks.find((t) => t.state === 'waiting' && !activeDownloads.has(t));
+    if (!next) break;
+    downloadOne(next);
+  }
+  queueRunning = activeDownloads.size > 0;
   updateSelBtn();
   renderTasks();
 }
 function pauseTask(t) {
-  if (t === currentTask && t.state === 'downloading') {
-    pauseRequested = true;
-    window.api.stopDownload();
+  if (t.state === 'downloading') {
+    t.pauseRequested = true;
+    window.api.stopDownload(t.url);
   } else if (t.state === 'waiting') {
     t.state = 'paused';
     renderTasks();
@@ -481,6 +495,7 @@ function pauseTask(t) {
 async function doExtract(urlsArg, opts) {
   let urls = urlsArg || extractUrls($('txtLinks').value);
   if (!urls.length) { alert('先把视频链接贴进上面的框里，一行一条。'); return; }
+  if (mode === 'home') urls = urls.map(normalizeHomeUrl);
   const dd = dedupeUrls(urls);
   if (dd.dup) writeLog(`重复链接 ${dd.dup} 条，已自动去重，只留一条`);
   urls = dd.urls;
@@ -595,6 +610,7 @@ async function init() {
   $('cmbQuality').value = settings.maxHeight || '1080';
   $('cmbFormat').value = settings.format || 'mp4';
   $('numFrag').value = settings.fragments || 4;
+  $('numConcurrent').value = settings.concurrentDownloads || 3;
   $('cmbCookies').value = settings.cookiesBrowser ?? '';
   $('txtCookiesFile').value = settings.cookiesFile || '';
   $('cookiesFileRow').style.display = $('cmbCookies').value === 'file' ? 'block' : 'none';
@@ -648,12 +664,12 @@ async function init() {
       if (t.state === 'waiting') t.state = 'paused';
       if (t.retryCountdown > 0) cancelRetry(t, 'paused'); // 手动暂停不重试
     });
-    if (currentTask) pauseTask(currentTask);
+    [...activeDownloads].forEach(pauseTask);
     renderTasks();
   });
   $('btnExtract').addEventListener('click', () => doExtract());
   $('btnDirect').addEventListener('click', async () => {
-    const urls = extractUrls($('txtLinks').value);
+    const urls = extractUrls($('txtLinks').value).map((u) => (mode === 'home' ? normalizeHomeUrl(u) : u));
     if (!urls.length) { alert('先把视频链接贴进上面的框里，一行一条。'); return; }
     await save(collectSettings());
     let fresh = urls;
@@ -684,7 +700,7 @@ async function init() {
       if (t.state === 'waiting') t.state = 'paused';
       if (t.retryCountdown > 0) cancelRetry(t, 'paused');
     });
-    if (currentTask) pauseTask(currentTask);
+    [...activeDownloads].forEach(pauseTask);
     renderTasks();
   });
   $('btnSelAll').addEventListener('click', () => {
@@ -771,20 +787,17 @@ async function init() {
   window.api.on('status', setStatus);
   window.api.on('log', writeLog);
   window.api.on('download:destination', () => {});
-  window.api.on('download:progress', ({ pct, speed, eta }) => {
-    if (currentTask) {
-      currentTask.pct = Number(pct);
-      currentTask.speed = speed;
-      currentTask.eta = eta;
-      currentTask.stage = '下载中';
+  const taskByUrl = (url) => tasks.find((t) => t.url === url);
+  window.api.on('download:progress', ({ url, pct, speed, eta }) => {
+    const t = taskByUrl(url);
+    if (t) {
+      t.pct = Number(pct); t.speed = speed; t.eta = eta; t.stage = '下载中';
       renderTasks();
     }
   });
-  window.api.on('download:stage', (stage) => {
-    if (currentTask && currentTask.stage !== stage) {
-      currentTask.stage = stage;
-      renderTasks();
-    }
+  window.api.on('download:stage', ({ url, stage }) => {
+    const t = taskByUrl(url);
+    if (t && t.stage !== stage) { t.stage = stage; renderTasks(); }
   });
   window.api.on('extract:row', ({ sourceUrl, rows }) => {
     // 先出一条显示一条：去掉该链接的解析占位，换上真实条目
@@ -802,17 +815,18 @@ async function init() {
     }
     renderTasks();
   });
-  window.api.on('download:skipped', () => {
-    if (currentTask) { currentTask.state = 'skipped'; currentTask.pct = 100; }
+  window.api.on('download:skipped', ({ url }) => {
+    const t = taskByUrl(url);
+    if (t) { t.state = 'skipped'; t.pct = 100; }
   });
-  window.api.on('download:error-line', () => {
-    // 只记录，不立刻判失败（yt-dlp 内部重试可能救回来）；最终成败看主进程返回
-    if (currentTask) currentTask.sawError = true;
+  window.api.on('download:error-line', ({ url }) => {
+    const t = taskByUrl(url);
+    if (t) t.sawError = true;
   });
-  window.api.on('download:done', ({ fileInfo, error }) => {
-    // 只记文件信息；成败由 runQueue 按主进程返回判定，这里抢先标 done
-    // 会把失败/跳过误标已完成并持久化（v5.0.9 bug）。
-    if (currentTask && fileInfo && !error) currentTask.fileInfo = fileInfo;
+  window.api.on('download:done', ({ url, fileInfo, error }) => {
+    // 只记文件信息；成败由 downloadOne 按主进程返回判定（v5.0.9 bug 教训）。
+    const t = taskByUrl(url);
+    if (t && fileInfo && !error) t.fileInfo = fileInfo;
     renderTasks();
   });
   let updateModalShown = false;

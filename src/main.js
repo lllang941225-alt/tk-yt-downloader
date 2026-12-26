@@ -14,18 +14,8 @@ const { parseZip } = require('./lib/zipstore');
 
 let win = null;
 let settings = null;
-let downloadProc = null;
-let lastDestination = null;
-let dlSawError = false;
-let dlSkipped = false;
-let dlStartedAt = 0;
-let dlCompleted = false;
-let dlLastError = '';
-let dlLastActivity = 0; // 最近一次 yt-dlp 输出时间（卡死看门狗）
-let dlMerging = false; // 合并/后处理阶段输出少，卡死阈值放宽
-let dlStalled = false;
-let dlWatchdog = null;
-let stopped = false;
+// 并发下载（v5.0.14）：每个下载任务一个 job，状态互不串台
+const downloadJobs = new Map(); // url -> job
 let pendingUpdate = null;
 let updateBusy = false;
 
@@ -44,6 +34,7 @@ function defaultSettings() {
     maxHeight: '1080',
     format: 'mp4',
     fragments: 8,
+    concurrentDownloads: 3, // 同时下载条数（v5.0.14，1-10）
     proxy: '',
     cookiesBrowser: '', // 默认不用 Cookies（v5.0.6 起）；'file'=用 cookies.txt 文件（v5.0.8）
     cookiesFile: '', // Netscape 格式 cookies.txt 路径（备选）
@@ -283,9 +274,39 @@ function platformName(extractor, url) {
   return extractor || '其他';
 }
 
+// 主页模式：YouTube 频道根链接自动补 /videos（v5.0.14）。
+// 根链接 flat-playlist 只返回 Videos/Shorts/Live 标签页条目，
+// 不补就会在列表里剩一整条频道链接、展开不出视频。
+function normalizeHomeUrl(u) {
+  try {
+    const x = new URL(u);
+    if (!/(^|\.)youtube\.com$/.test(x.hostname)) return u;
+    const p = x.pathname.replace(/\/$/, '');
+    if (/^\/(@[^/]+|channel\/[^/]+|c\/[^/]+|user\/[^/]+)$/.test(p)) {
+      x.pathname = p + '/videos'; x.search = ''; x.hash = '';
+      return x.toString();
+    }
+    return u;
+  } catch { return u; }
+}
+// 条目是不是频道标签页/播放列表（不是单个视频）
+function isTabEntry(it) {
+  if (!it) return false;
+  const u = String(it.webpage_url || it.url || '');
+  return it._type === 'playlist' || /youtube:tab/i.test(String(it.ie_key || it.extractor_key || ''))
+    || /\/(videos|shorts|streams|playlists|community|featured)\/?$/.test(u.split('?')[0]);
+}
+
 function toRows(obj, sourceUrl) {
   if (!obj) return [];
-  const items = Array.isArray(obj.entries) ? obj.entries.filter(Boolean) : [obj];
+  let items = Array.isArray(obj.entries) ? obj.entries.filter(Boolean) : [obj];
+  // 嵌套 entries（频道→标签→视频）递归摊平，只留视频条目
+  const flat = [];
+  for (const it of items) {
+    if (Array.isArray(it.entries) && it.entries.length) flat.push(...it.entries.filter(Boolean));
+    else flat.push(it);
+  }
+  items = flat;
   return items.map((it) => {
     const url = it.webpage_url || it.url || sourceUrl;
     let thumb = it.thumbnail || '';
@@ -962,12 +983,27 @@ async function extract(urls, limit, mode, force, opts = {}) {
       const base = mode === 'home'
         ? ['-J', '--flat-playlist', '--no-warnings', '--ignore-errors', '--playlist-end', String(limit), ...NET_ARGS]
         : [...fieldPrintArgs(), '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
-      const { parsed, err, cancelled, cookieBlocked } = await extractWithFallback(url, base, mode !== 'home', opts);
+      const fetchUrl = mode === 'home' ? normalizeHomeUrl(url) : url;
+      if (fetchUrl !== url) extractJobs.set(fetchUrl, extractJobs.get(url) || { cancelled: false });
+      let { parsed, err, cancelled, cookieBlocked } = await extractWithFallback(fetchUrl, base, mode !== 'home', opts);
+      // 频道根链接返回的是标签页条目时，进 Videos 标签再展开一次
+      if (mode === 'home' && parsed && Array.isArray(parsed.entries) && parsed.entries.length
+        && parsed.entries.filter(Boolean).every(isTabEntry)) {
+        const tabs = parsed.entries.filter(Boolean);
+        const tab = tabs.find((t) => /\/videos\/?$/.test(String(t.webpage_url || t.url || '').split('?')[0])) || tabs[0];
+        const tabUrl = tab.webpage_url || tab.url;
+        if (tabUrl) {
+          extractJobs.set(tabUrl, extractJobs.get(url) || { cancelled: false });
+          const r2 = await extractWithFallback(tabUrl, base, false, opts);
+          if (r2.parsed) { parsed = r2.parsed; err = r2.err; }
+        }
+      }
       done++;
       send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
       if (cancelled || isCancelled(url)) continue;
       if (parsed) {
-        const r = markAlreadyDownloaded(dedupeRows(cleanFastRows(toRows(parsed, url))));
+        let r = markAlreadyDownloaded(dedupeRows(cleanFastRows(toRows(parsed, url))));
+        if (mode === 'home') r = r.filter((row) => !isTabEntry(row)).slice(0, limit);
         rows.push(...r);
         urlCache.set(ukey, { rows: r, at: Date.now() });
         send('extract:row', { sourceUrl: url, rows: r }); // 先出一条显示一条
@@ -1017,8 +1053,9 @@ async function enrichRows(rows) {
 // ---------- download ----------
 function download(links, mode, limit, _opts = {}) {
   return new Promise(async (resolve) => {
-    if (downloadProc) return resolve({ ok: false, error: '正在下载中' });
-    links = dedupeUrls(links);
+    links = dedupeUrls(mode === 'home' ? links.map(normalizeHomeUrl) : links);
+    const jobKey = links[0] || '';
+    if (downloadJobs.has(jobKey)) return resolve({ ok: false, error: '这条正在下载中' });
     if (!links.length) return resolve({ ok: false, error: '没有要下载的链接' });
     let p;
     try { p = await ensureEngine(); } catch (e) {
@@ -1026,7 +1063,8 @@ function download(links, mode, limit, _opts = {}) {
     }
       await prepareBrowserCookies();
     fs.mkdirSync(settings.outputDir, { recursive: true });
-    const batchFile = path.join(userData(), 'links_gui.txt');
+    const batchFile = path.join(userData(),
+      'links_' + require('crypto').createHash('sha1').update(jobKey).digest('hex').slice(0, 12) + '.txt');
     fs.writeFileSync(batchFile, links.join('\n'), 'utf8');
     const height = settings.maxHeight || '1080';
     // 单条且有预取的完整 info json（25 分钟内）就复用，跳过重新解析
@@ -1035,7 +1073,7 @@ function download(links, mode, limit, _opts = {}) {
       const f = infoFileFor(links[0]);
       if (fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs < 25 * 60 * 1000) infoFile = f;
     }
-    send('download:stage', infoFile ? '连接中' : '解析中');
+    send('download:stage', { url: jobKey, stage: infoFile ? '连接中' : '解析中' });
     status(infoFile ? '连接中...' : '解析中...');
     const args = [
       '--ffmpeg-location', p.bin,
@@ -1058,20 +1096,21 @@ function download(links, mode, limit, _opts = {}) {
     else args.push('-a', batchFile);
     log(`==== 开始下载 ${links.length} 条 ====`);
     status('下载中...');
-    stopped = false;
-    dlSawError = false; dlSkipped = false; dlLastError = ''; dlStartedAt = Date.now(); dlCompleted = false;
-    dlStalled = false; dlMerging = false; dlLastActivity = Date.now();
-    downloadProc = spawn(p.ytDlp, args, { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    const job = { url: jobKey, proc: null, stopped: false, sawError: false, skipped: false,
+      lastError: '', startedAt: Date.now(), completed: false, stalled: false, merging: false,
+      lastActivity: Date.now(), lastDestination: null, watchdog: null };
+    downloadJobs.set(jobKey, job);
+    const proc = spawn(p.ytDlp, args, { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    job.proc = proc;
     // 卡死看门狗：90 秒没有任何输出（速度为 0/连接挂住）判定卡死，杀掉走自动重试；
     // 合并阶段本来就安静，阈值放宽到 300 秒，免得误杀大文件合并。
-    if (dlWatchdog) clearInterval(dlWatchdog);
-    dlWatchdog = setInterval(() => {
-      if (!downloadProc || stopped) return;
-      const limit = dlMerging ? 300000 : 90000;
-      if (Date.now() - dlLastActivity > limit) {
-        dlStalled = true; dlSawError = true; dlLastError = 'LANGCHI_STALL';
+    job.watchdog = setInterval(() => {
+      if (job.stopped) return;
+      const limit = job.merging ? 300000 : 90000;
+      if (Date.now() - job.lastActivity > limit) {
+        job.stalled = true; job.sawError = true; job.lastError = 'LANGCHI_STALL';
         log('下载长时间无进度，判定卡死，杀掉进程等自动重试...');
-        killTree(downloadProc);
+        killTree(proc);
       }
     }, 5000);
     let buf = '';
@@ -1079,21 +1118,24 @@ function download(links, mode, limit, _opts = {}) {
       buf += d;
       const lines = buf.split(/\r?\n/);
       buf = lines.pop();
-      for (const line of lines) if (line.trim()) handleDlLine(line);
+      for (const line of lines) if (line.trim()) handleDlLine(line, job);
     };
-    downloadProc.stdout.setEncoding('utf8');
-    downloadProc.stderr.setEncoding('utf8');
-    downloadProc.stdout.on('data', onData);
-    downloadProc.stderr.on('data', onData);
-    downloadProc.on('error', (e) => {
-      downloadProc = null;
-      if (dlWatchdog) { clearInterval(dlWatchdog); dlWatchdog = null; }
-      send('download:done', { stopped: false, error: e.message });
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
+    proc.stdout.on('data', onData);
+    proc.stderr.on('data', onData);
+    proc.on('error', (e) => {
+      downloadJobs.delete(jobKey);
+      if (job.watchdog) clearInterval(job.watchdog);
+      send('download:done', { url: jobKey, stopped: false, error: e.message });
       resolve({ ok: false, error: e.message });
     });
-    downloadProc.on('close', async (code) => {
-      downloadProc = null;
-      if (dlWatchdog) { clearInterval(dlWatchdog); dlWatchdog = null; }
+    proc.on('close', async (code) => {
+      downloadJobs.delete(jobKey);
+      if (job.watchdog) clearInterval(job.watchdog);
+      const stopped = job.stopped, dlStalled = job.stalled, dlSkipped = job.skipped,
+        dlSawError = job.sawError, dlLastError = job.lastError, dlCompleted = job.completed,
+        dlStartedAt = job.startedAt;
       // Cookies 链：无 Cookies 失败且像需要登录 -> 带 Cookies 重试一次；
       // 带 Cookies 读不到 Cookie 库 -> 降级无 Cookies，不判失败（公开视频直接能下）。
       if (!stopped && !dlStalled && !dlSkipped && dlSawError && hasCookies()) {
@@ -1120,10 +1162,10 @@ function download(links, mode, limit, _opts = {}) {
         return resolve(r);
       }
       let fileInfo = null;
-      if (lastDestination) {
+      if (job.lastDestination) {
         // 合并后扩展名可能变，按同名不同扩展找实际文件
-        const dir = path.dirname(lastDestination);
-        const base = path.basename(lastDestination).replace(/\.[^.]+$/, '');
+        const dir = path.dirname(job.lastDestination);
+        const base = path.basename(job.lastDestination).replace(/\.[^.]+$/, '');
         try {
           const hit = fs.readdirSync(dir).find((f) =>
             f.replace(/\.[^.]+$/, '') === base && !f.endsWith('.part'));
@@ -1138,7 +1180,7 @@ function download(links, mode, limit, _opts = {}) {
           }
         } catch { /* ignore */ }
       }
-      lastDestination = null;
+      job.lastDestination = null;
       // 失败判定：退出码非 0，或出现 ERROR 且没下到文件（已下过跳过不算失败）。
       // 手动停止（暂停/删除）不算失败，不触发自动重试。
       const cleanSkip = dlSkipped && !dlSawError && code === 0;
@@ -1156,48 +1198,49 @@ function download(links, mode, limit, _opts = {}) {
         : null;
       const noRetry = cookieBlocked;
       if (noRetry) logCookieHint();
-      send('download:done', { stopped, fileInfo, error });
+      send('download:done', { url: jobKey, stopped, fileInfo, error });
       resolve(failed ? { ok: false, error, noRetry } : { ok: true, skipped: cleanSkip });
     });
   });
 }
 
-function handleDlLine(line) {
-  dlLastActivity = Date.now();
-  if (/Merging formats|Embedding thumbnail|Post-process/.test(line)) dlMerging = true;
+function handleDlLine(line, job) {
+  job.lastActivity = Date.now();
+  if (/Merging formats|Embedding thumbnail|Post-process/.test(line)) job.merging = true;
   if (/Extracting URL|Downloading (webpage|player|m3u8|api)/.test(line)) {
-    send('download:stage', '解析中'); return;
+    send('download:stage', { url: job.url, stage: '解析中' }); return;
   }
   if (/\[info\]|Downloading 1 format|Merging formats/.test(line)) {
-    send('download:stage', '连接中');
+    send('download:stage', { url: job.url, stage: '连接中' });
   }
   let m = line.match(/\[download\]\s+Destination:\s+(.+)$/);
-  if (m) send('download:stage', '连接中');
-  if (m) { lastDestination = m[1].trim(); send('download:destination', lastDestination); log(line); return; }
+  if (m) send('download:stage', { url: job.url, stage: '连接中' });
+  if (m) { job.lastDestination = m[1].trim(); send('download:destination', { url: job.url, path: job.lastDestination }); log(line); return; }
   m = line.match(/\[download\]\s+([\d.]+)%\s+of\s+~?\s*(\S+)\s+at\s+(\S+)\s+ETA\s+(\S+)/);
   if (m) {
-    status(`下载中 ${m[1]}% · ${m[3]} · 剩余 ${m[4]}`);
-    send('download:stage', '下载中');
-    send('download:progress', { pct: m[1], speed: m[3], eta: m[4] });
+    send('download:stage', { url: job.url, stage: '下载中' });
+    send('download:progress', { url: job.url, pct: m[1], speed: m[3], eta: m[4] });
     return;
   }
   if (/has already been downloaded|already been recorded in the archive/.test(line)) {
-    dlSkipped = true; send('download:skipped'); log('已下载过，跳过：' + line); return;
+    job.skipped = true; send('download:skipped', { url: job.url }); log('已下载过，跳过：' + line); return;
   }
   if (/\[download\]\s+100%|Merging formats into/.test(line)) {
-    dlCompleted = true; dlSawError = false; // 内部重试救回来了，不算失败
+    job.completed = true; job.sawError = false; // 内部重试救回来了，不算失败
   }
   if (/ERROR/.test(line)) {
-    dlSawError = true; dlLastError = line; dlSkipped = false; // 跳过后又报错不算跳过
-    send('download:error-line', line); log(line); return;
+    job.sawError = true; job.lastError = line; job.skipped = false; // 跳过后又报错不算跳过
+    send('download:error-line', { url: job.url, line }); log(line); return;
   }
   log(line);
 }
 
-function stopDownload() {
-  if (!downloadProc) return;
-  stopped = true;
-  spawn('taskkill.exe', ['/PID', String(downloadProc.pid), '/T', '/F'], { windowsHide: true });
+function stopDownload(url) {
+  const jobs = url ? [downloadJobs.get(url)].filter(Boolean) : [...downloadJobs.values()];
+  for (const job of jobs) {
+    job.stopped = true;
+    if (job.proc) killTree(job.proc);
+  }
 }
 
 async function updateEngine() {
@@ -1227,7 +1270,7 @@ async function checkForUpdate(manual) {
 async function applyPendingUpdate() {
   if (!pendingUpdate) return { ok: false, error: '没有待更新的版本，先检查更新' };
   if (updateBusy) return { ok: false, error: '更新正在进行中' };
-  if (downloadProc) return { ok: false, error: '正在下载视频，等下载完成或先停止，再更新软件。' };
+  if (downloadJobs.size) return { ok: false, error: '正在下载视频，等下载完成或先停止，再更新软件。' };
   updateBusy = true;
   try {
     send('update:progress', { phase: '下载更新包…', percent: 10 });
@@ -1417,7 +1460,7 @@ ipcMain.handle('extract', async (_e, { urls, limit, mode, force, opts }) => {
   catch (e) { return { ok: false, error: `引擎下载失败：${e.message}。请确认 v2rayN 开着（TUN 模式）能连 GitHub。` }; }
 });
 ipcMain.handle('download:start', (_e, { links, mode, limit, opts }) => download(links, mode, limit, opts || {}));
-ipcMain.handle('download:stop', () => stopDownload());
+ipcMain.handle('download:stop', (_e, url) => stopDownload(url));
 ipcMain.handle('extract:cancel', (_e, url) => {
   const job = extractJobs.get(url) || { cancelled: false };
   job.cancelled = true;

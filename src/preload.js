@@ -10,7 +10,7 @@ contextBridge.exposeInMainWorld('api', {
   openFolder: () => ipcRenderer.invoke('folder:open'),
   extract: (urls, limit, mode, force, opts) => ipcRenderer.invoke('extract', { urls, limit, mode, force, opts }),
   startDownload: (links, mode, limit, opts) => ipcRenderer.invoke('download:start', { links, mode, limit, opts }),
-  stopDownload: () => ipcRenderer.invoke('download:stop'),
+  stopDownload: (url) => ipcRenderer.invoke('download:stop', url),
   cancelExtract: (url) => ipcRenderer.invoke('extract:cancel', url),
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
   updateEngine: () => ipcRenderer.invoke('engine:update'),
