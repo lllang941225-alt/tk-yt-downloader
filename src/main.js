@@ -837,6 +837,31 @@ const ELEVATOR_GUIDS = {
   },
 };
 function elevatorDecrypt(browser, cipherBuf) {
+  // 首选预编译小 exe（assets/langchi-elevator.exe）：PowerShell Add-Type 编译
+  // 这段 COM 代码在部分电脑被 AMSI/受限语言模式拦下，报 TypeNotFound
+  // （类型根本没编译出来），预编译 exe 没这个问题。exe 失败再走 PowerShell 兜底，
+  // 两条路的完整错误都写进日志。
+  const exePath = path.join(__dirname, 'assets', 'langchi-elevator.exe');
+  const tryExe = () => new Promise((resolve, reject) => {
+    if (!fs.existsSync(exePath)) return reject(new Error('langchi-elevator.exe 不存在'));
+    const p = spawn(exePath, [browser, cipherBuf.toString('base64')], { windowsHide: true });
+    let out = ''; let err = '';
+    const timer = setTimeout(() => { p.kill(); reject(new Error('langchi-elevator 超时 30 秒')); }, 30000);
+    p.stdout.on('data', (d) => { out += d; });
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('error', (e) => { clearTimeout(timer); reject(e); });
+    p.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0 && out.trim()) resolve(Buffer.from(out.trim(), 'base64'));
+      else reject(new Error(`langchi-elevator 退出码 ${code}：${err.trim().slice(0, 500) || '无输出'}`));
+    });
+  });
+  return tryExe().catch((exeErr) =>
+    elevatorDecryptPs(browser, cipherBuf).catch((psErr) => {
+      throw new Error(`exe：${exeErr.message}；PowerShell：${psErr.message}`);
+    }));
+}
+function elevatorDecryptPs(browser, cipherBuf) {
   const g = ELEVATOR_GUIDS[browser];
   // C# 经 PowerShell Add-Type 编译调用 COM；密文/明文是字节型 BSTR
   // (SysAllocStringByteLen)，不能用普通字符串封送。
@@ -896,10 +921,14 @@ public static class LangchiElevator {
     }
   }
 }`;
-  const psCmd = '$cs=[Console]::In.ReadToEnd(); ' +
-    'Add-Type -TypeDefinition $cs -Language CSharp; ' +
+  const psCmd = "$ErrorActionPreference='Stop'; " +
+    'try { $cs=[Console]::In.ReadToEnd(); ' +
+    'Add-Type -TypeDefinition $cs -Language CSharp -ReferencedAssemblies @("System.dll"); ' +
+    "if (-not ('LangchiElevator' -as [type])) { throw 'Add-Type 后 LangchiElevator 类型不存在（可能被 AMSI/受限语言模式拦截）' }; " +
     '$cipher=[Convert]::FromBase64String($env:LANGCHI_CIPHER); ' +
-    '[Console]::Out.Write([LangchiElevator]::Decrypt($env:LANGCHI_CLSID, $cipher))';
+    '[Console]::Out.Write([LangchiElevator]::Decrypt($env:LANGCHI_CLSID, $cipher)) ' +
+    '} catch { [Console]::Error.WriteLine($_.Exception.ToString()); ' +
+    '[Console]::Error.WriteLine($_.ScriptStackTrace); exit 1 }';
   return new Promise((resolve, reject) => {
     const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
       { windowsHide: true, env: { ...process.env, LANGCHI_CLSID: g.clsid,
@@ -912,8 +941,8 @@ public static class LangchiElevator {
     ps.on('close', (code) => {
       clearTimeout(timer);
       if (code === 0 && out.trim()) resolve(Buffer.from(out.trim(), 'base64'));
-      else reject(new Error((err.trim().split(/\r?\n/).filter(Boolean).pop() ||
-        `PowerShell 退出码 ${code}`).slice(0, 300)));
+      else reject(new Error((err.trim() ||
+        `PowerShell 退出码 ${code}`).slice(0, 800)));
     });
     ps.stdin.end(cs);
   });
