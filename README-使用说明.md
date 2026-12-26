@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.20（Electron 版）
+# 浪驰下载器 v5.0.21（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.20.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.21.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + QuickJS，约 110MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -31,6 +31,10 @@ v5 之后的新版本在软件内在线更新。
 
 - 无代码签名，首次打开 Windows SmartScreen 可能拦截，点「更多信息 → 仍要运行」。
 - 批量扒主页别太猛，防平台限流。
+
+## v5.0.21 Cookies 读取修复
+
+修现读 Chrome/Edge Cookies 时报「Value is too large to be represented as a JavaScript number」：expires_utc 是 int64 微秒时间戳，改 CAST 成文本用 BigInt 换算，不再溢出降级。
 
 ## v5.0.20 独立设置界面 + 借鉴 CR 设置全套
 

@@ -1029,7 +1029,8 @@ async function prepareBrowserCookies() {
     const { DatabaseSync } = require('node:sqlite');
     const db = new DatabaseSync(dbCopy, { readOnly: true });
     const rows = db.prepare(
-      "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly " +
+      // expires_utc 是 Chrome 微秒时间戳（int64，远超 JS 安全整数），CAST 成文本再用 BigInt 算
+      "SELECT host_key, name, value, encrypted_value, path, CAST(expires_utc AS TEXT) AS expires_utc, is_secure, is_httponly " +
       "FROM cookies WHERE host_key LIKE '%youtube.com' OR host_key LIKE '%google.com' " +
       "OR host_key LIKE '%tiktok.com'").all();
     db.close();
@@ -1056,7 +1057,8 @@ async function prepareBrowserCookies() {
         cookies.push({
           domain: r.host_key, name: r.name, value, path: r.path || '/',
           secure: !!r.is_secure, httpOnly: !!r.is_httponly,
-          expirationDate: r.expires_utc ? Math.floor(r.expires_utc / 1e6 - 11644473600) : 0,
+          expirationDate: r.expires_utc && r.expires_utc !== '0'
+            ? Number(BigInt(r.expires_utc) / 1000000n - 11644473600n) : 0,
         });
       } catch {
         failed++;
