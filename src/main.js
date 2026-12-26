@@ -7,6 +7,7 @@
 // 老版 config.txt/archive.txt/bin 若在程序目录旁存在则兼容读取。
 const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, clipboard, nativeImage, session, net: electronNet } = require('electron');
 const { spawn } = require('child_process');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const updateLib = require('./lib/update');
@@ -36,7 +37,22 @@ function defaultSettings() {
     fragments: 8,
     concurrentDownloads: 3, // 同时下载条数（v5.0.14，1-10）
     proxy: '',
-    cookiesBrowser: '', // 默认不用 Cookies（v5.0.6 起）；'file'=用 cookies.txt 文件（v5.0.8）
+    proxyMode: 'auto', // auto=自动检测（系统代理/v2rayN 端口）/ none / custom（v5.0.20）
+    cookiesAuto: true, // Cookies 自动获取（v5.0.20，默认开）
+    chromeFirst: true, // Google Chrome 优先
+    cookiesAutoSet: true,
+    aria2: true, // Aria2 加速下载（v5.0.20）
+    speedLimit: '', // ''=无限制，1M/2M/5M/10M
+    downloadCover: false,
+    downloadSubs: false,
+    subLangs: 'en,zh-Hans',
+    autoStartUnfinished: true, // 启动自动开始未完成任务
+    autoStartAdded: true, // 任务添加后立即开始
+    afterAll: 'none', // none/shutdown/sleep/quit
+    notifyDone: true,
+    soundDone: false,
+    closeToTray: false,
+    cookiesBrowser: 'chrome', // 自动获取默认 chrome 现读（v5.0.20）；'file'=cookies.txt
     cookiesFile: '', // Netscape 格式 cookies.txt 路径（备选）
     cookiesDefaultNone: true, // v5.0.6 一次性迁移标记
     autoUpdate: true,
@@ -97,6 +113,14 @@ function loadSettings() {
       settings.cookiesDefaultNone = true;
       migrated = true;
     }
+    if (!saved.cookiesAutoSet) {
+      // v5.0.20：Cookies 自动获取默认开、Chrome 优先；之前选「不用」的改 chrome 现读
+      settings.cookiesAuto = true;
+      settings.chromeFirst = true;
+      if (!settings.cookiesBrowser) settings.cookiesBrowser = 'chrome';
+      settings.cookiesAutoSet = true;
+      migrated = true;
+    }
     if (migrated) saveSettings();
   } catch {
     settings = importLegacyConfig() || defaultSettings();
@@ -133,6 +157,7 @@ function enginePaths() {
     ffmpeg: pick('ffmpeg.exe'),
     deno: pick('deno.exe'),
     qjs: pick('qjs.exe'),
+    aria2c: pick('aria2c.exe'),
     potPlugin: path.join(binDir(), 'yt-dlp-plugins', 'bgutil-ytdlp-pot-provider.zip'),
     potServer: path.join(binDir(), 'pot-server'),
     bin: binDir(),
@@ -198,6 +223,21 @@ async function ensureEngine() {
     fs.writeFileSync(path.join(binDir(), 'qjs.exe'),
       await fetchBuffer('https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-windows-x86_64.exe', 300000));
   }
+  // Aria2 加速（v5.0.20）：开关开着才下，约 5MB；下不到不影响内置下载。
+  if (settings.aria2 && !fs.existsSync(p.aria2c)) {
+    try {
+      status('正在下载 Aria2 加速组件...');
+      const zip = path.join(binDir(), 'aria2.zip');
+      fs.writeFileSync(zip, await fetchBuffer(
+        'https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip', 300000));
+      await expandZip(zip, binDir());
+      const found = findFile(binDir(), 'aria2c.exe');
+      if (found && found !== path.join(binDir(), 'aria2c.exe')) {
+        fs.copyFileSync(found, path.join(binDir(), 'aria2c.exe'));
+      }
+      fs.rmSync(zip, { force: true });
+    } catch (e) { log('Aria2 组件下载失败（回退内置下载）：' + e.message); }
+  }
   // PO Token（过 YouTube 机器人验证，不依赖登录）：bgutil 插件 + 生成脚本。
   // 脚本用 Electron 自带 Node 跑（ELECTRON_RUN_AS_NODE），不另下 node.exe。
   try {
@@ -220,13 +260,88 @@ async function ensureEngine() {
   return enginePaths();
 }
 
+// Cookies 有效来源：自动获取开 + Chrome 优先时强制 chrome 现读（文件模式除外）。
+function effectiveCookiesBrowser() {
+  if (settings.cookiesBrowser === 'file') return 'file';
+  if (settings.cookiesAuto && settings.chromeFirst) return 'chrome';
+  if (settings.cookiesAuto && !settings.cookiesBrowser) return 'chrome';
+  return settings.cookiesBrowser || '';
+}
 // Cookies 来源可用性：浏览器名，或 cookies.txt 文件存在（选了文件但文件没了等于没选）。
 function hasCookies() {
-  if (!settings.cookiesBrowser) return false;
-  if (settings.cookiesBrowser === 'file') {
+  const b = effectiveCookiesBrowser();
+  if (!b) return false;
+  if (b === 'file') {
     return !!(settings.cookiesFile && fs.existsSync(settings.cookiesFile));
   }
   return true;
+}
+
+// ---------- 代理自动检测（v5.0.20）----------
+let effectiveProxy = '';
+let proxyCheckedAt = 0;
+function probePort(port) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: '127.0.0.1', port });
+    const done = (ok) => { try { sock.destroy(); } catch { /* ignore */ } resolve(ok); };
+    sock.setTimeout(350);
+    sock.once('connect', () => done(true));
+    sock.once('timeout', () => done(false));
+    sock.once('error', () => done(false));
+  });
+}
+async function detectProxy(force) {
+  const mode = settings.proxyMode || 'auto';
+  if (mode === 'none') { effectiveProxy = ''; return { mode, proxy: '', source: '不使用代理' }; }
+  if (mode === 'custom') {
+    effectiveProxy = (settings.proxy || '').trim();
+    return { mode, proxy: effectiveProxy, source: '自定义代理' };
+  }
+  if (!force && Date.now() - proxyCheckedAt < 60000) {
+    return { mode, proxy: effectiveProxy, source: effectiveProxy ? '自动检测' : '直连（TUN）' };
+  }
+  proxyCheckedAt = Date.now();
+  // 1) 系统代理（Electron session 解析 PAC/系统设置）
+  try {
+    const r = await session.defaultSession.resolveProxy('https://www.youtube.com/');
+    const m = String(r || '').match(/(PROXY|SOCKS5|SOCKS)\s+([^;\s]+)/i);
+    if (m) {
+      effectiveProxy = `${/^SOCKS/i.test(m[1]) ? 'socks5' : 'http'}://${m[2]}`;
+      return { mode, proxy: effectiveProxy, source: '系统代理' };
+    }
+  } catch { /* ignore */ }
+  // 2) 常见本地代理端口：v2rayN 10809(HTTP)/10808(SOCKS)、Clash 7890、1080
+  for (const [port, scheme] of [[10809, 'http'], [10808, 'socks5'], [7890, 'http'], [1080, 'socks5']]) {
+    if (await probePort(port)) {
+      effectiveProxy = `${scheme}://127.0.0.1:${port}`;
+      return { mode, proxy: effectiveProxy, source: `本地代理端口 ${port}` };
+    }
+  }
+  effectiveProxy = ''; // 没探到就直连，开 TUN 时流量已被接管
+  return { mode, proxy: '', source: '直连（TUN）' };
+}
+async function testYoutube() {
+  const det = await detectProxy(true);
+  const proxy = det.proxy;
+  const t0 = Date.now();
+  return new Promise((resolve) => {
+    const args = ['-s', '-o', process.platform === 'win32' ? 'NUL' : '/dev/null',
+      '-w', '%{http_code}', '--max-time', '15'];
+    if (proxy) args.push('-x', proxy);
+    args.push('https://www.youtube.com/generate_204');
+    const c = spawn(process.platform === 'win32' ? 'curl.exe' : 'curl', args, { windowsHide: true });
+    let out = ''; let err = '';
+    c.stdout.on('data', (d) => { out += d; });
+    c.stderr.on('data', (d) => { err += d; });
+    c.on('error', (e) => resolve({ ok: false, proxy, source: det.source,
+      ms: Date.now() - t0, error: e.message }));
+    c.on('close', () => {
+      const code = out.trim();
+      const ok = code === '204' || code === '200';
+      resolve({ ok, proxy, source: det.source, ms: Date.now() - t0,
+        error: ok ? '' : (err.trim() || `HTTP ${code || '无响应'}`) });
+    });
+  });
 }
 const sourceCookiesFile = () => path.join(userData(), 'cookies-source.txt');
 function hasSourceCookies() {
@@ -244,16 +359,16 @@ function commonArgs(withCookies = true, opts = {}) {
     args.push('--js-runtimes', `node:${process.execPath}`);
     args.push('--extractor-args', `youtubepot-bgutilscript:server_home=${p.potServer}`);
   }
-  if (settings.proxy && settings.proxy.trim()) args.push('--proxy', settings.proxy.trim());
+  if (effectiveProxy) args.push('--proxy', effectiveProxy);
   if (withCookies && opts.useSourceCookies && hasSourceCookies()) {
     // 右键「打开源网页并重试」抓的访客 cookies，优先用它（过机器人验证/刷新状态）
     args.push('--cookies', sourceCookiesFile());
   } else if (withCookies && hasCookies()) {
-    if (settings.cookiesBrowser === 'file') args.push('--cookies', settings.cookiesFile);
-    else if ((settings.cookiesBrowser === 'chrome' || settings.cookiesBrowser === 'edge') &&
-             fs.existsSync(browserCookiesFile())) {
+    const cb = effectiveCookiesBrowser();
+    if (cb === 'file') args.push('--cookies', settings.cookiesFile);
+    else if ((cb === 'chrome' || cb === 'edge') && fs.existsSync(browserCookiesFile())) {
       args.push('--cookies', browserCookiesFile()); // 自行解密的，不怕 Chrome 锁库
-    } else args.push('--cookies-from-browser', settings.cookiesBrowser);
+    } else args.push('--cookies-from-browser', cb);
   }
   return args;
 }
@@ -860,7 +975,7 @@ function copyLockedFile(src, dst) {
 
 async function prepareBrowserCookies() {
   if (process.platform !== 'win32') return false;
-  const browser = settings.cookiesBrowser;
+  const browser = effectiveCookiesBrowser();
   if (browser !== 'chrome' && browser !== 'edge') return false;
   // 现读最新登录状态（YouTube 会轮换，旧快照很快过期）；60 秒内复用防批量下载反复读
   if (Date.now() - browserCookiesAt < 60 * 1000 &&
@@ -971,6 +1086,7 @@ async function prepareBrowserCookies() {
 
 async function extract(urls, limit, mode, force, opts = {}) {
   await ensureEngine();
+  await detectProxy(false);
   await prepareBrowserCookies();
   urls = dedupeUrls(urls); // 同一批重复链接自动去重，只留一条
   const key = `${mode}|${limit}|${urls.join('\n')}`;
@@ -1128,7 +1244,8 @@ function download(links, mode, limit, _opts = {}) {
       return resolve({ ok: false, error: `引擎下载失败：${e.message}。请确认 v2rayN 开着（TUN 模式）能连 GitHub。` });
     }
     if (abortIfStopped()) return;
-      await prepareBrowserCookies();
+    await detectProxy(false);
+    await prepareBrowserCookies();
     if (abortIfStopped()) return;
     fs.mkdirSync(settings.outputDir, { recursive: true });
     const batchFile = path.join(userData(),
@@ -1141,6 +1258,8 @@ function download(links, mode, limit, _opts = {}) {
       const f = infoFileFor(links[0]);
       if (fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs < 25 * 60 * 1000) infoFile = f;
     }
+    const useAria2 = !!(settings.aria2 && !_opts.noAria2 && fs.existsSync(p.aria2c));
+    job.useAria2 = useAria2;
     send('download:stage', { url: jobKey, stage: infoFile ? '连接中' : '解析中' });
     status(infoFile ? '连接中...' : '解析中...');
     const args = [
@@ -1150,6 +1269,15 @@ function download(links, mode, limit, _opts = {}) {
       '-o', path.join(settings.outputDir, '%(uploader)s - %(title).80B [%(id)s].%(ext)s'),
       '--embed-thumbnail',
       '--concurrent-fragments', String(settings.fragments || 8),
+      ...(settings.downloadCover ? ['--write-thumbnail'] : []),
+      ...(settings.downloadSubs ? ['--write-subs', '--write-auto-subs',
+        '--sub-langs', (settings.subLangs || 'en,zh-Hans').trim() || 'en,zh-Hans',
+        '--convert-subs', 'srt'] : []),
+      ...(settings.speedLimit && !useAria2 ? ['--limit-rate', settings.speedLimit] : []),
+      ...(useAria2 ? ['--downloader', 'aria2c',
+        '--downloader-args',
+        `aria2c:-x 16 -s 16 -k 1M --summary-interval=1 --console-log-level=notice` +
+        (settings.speedLimit ? ` --max-download-limit=${settings.speedLimit}` : '')] : []),
       '--continue', // 断点续传：失败重试复用 .part 进度文件，不从头下
       '--socket-timeout', '30', '--retries', '3', '--fragment-retries', '5',
       '--extractor-retries', '2', '--ignore-errors',
@@ -1200,6 +1328,12 @@ function download(links, mode, limit, _opts = {}) {
       const stopped = job.stopped, dlStalled = job.stalled, dlSkipped = job.skipped,
         dlSawError = job.sawError, dlLastError = job.lastError, dlCompleted = job.completed,
         dlStartedAt = job.startedAt;
+      // Aria2 失败回退内置下载一次（进度/分片兼容问题不拖死任务）
+      if (!stopped && !dlSkipped && job.useAria2 && (code !== 0 || (dlSawError && !dlCompleted))) {
+        log('Aria2 下载失败，回退内置下载重试...');
+        const r = await download(links, mode, limit, { ..._opts, noAria2: true });
+        return resolve(r);
+      }
       // Cookies 链：无 Cookies 失败且像需要登录 -> 带 Cookies 重试一次；
       // 带 Cookies 读不到 Cookie 库 -> 降级无 Cookies，不判失败（公开视频直接能下）。
       if (!stopped && !dlStalled && !dlSkipped && dlSawError && hasCookies()) {
@@ -1282,6 +1416,16 @@ function handleDlLine(line, job) {
   if (m) { job.lastDestination = m[1].trim(); send('download:destination', { url: job.url, path: job.lastDestination }); log(line); return; }
   // 进度行速度可能是 "Unknown B/s"（两个词）或 "1.23MiB/s"，ETA 也可能是 Unknown，
   // 旧正则只认单个词速度，整行匹配失败只进日志，条目进度条不动（v5.0.18 修）。
+  // Aria2 进度行：[#abc123 10MiB/100MiB(10%) CN:16 DL:5.2MiB ETA:17s]
+  m = line.match(/\(\s*([\d.]+)%\)[^\]]*DL:([\d.]+\s*[KMGT]?i?B)/i);
+  if (m && /CN:|DL:/.test(line)) {
+    const etaM = line.match(/ETA:([0-9hms]+)/i);
+    if (Number(m[1]) >= 100) job.completed = true;
+    send('download:stage', { url: job.url, stage: '下载中' });
+    send('download:progress', { url: job.url, pct: m[1],
+      speed: m[2].replace(/\s+/g, '') + '/s', eta: etaM ? etaM[1] : '', size: '' });
+    return;
+  }
   m = line.match(/\[download\]\s+([\d.]+)%\s+of\s+~?\s*(\S+)(?:\s+at\s+(.+?)\s+ETA\s+(\S+))?/);
   if (m) {
     const speed = (m[3] || '').trim();
@@ -1392,6 +1536,12 @@ function createWindow() {
     }
     if (settings.autoUpdate) setTimeout(() => checkForUpdate(false), 3000);
   });
+  win.on('close', (e) => {
+    if (settings.closeToTray && !app._quitting) {
+      e.preventDefault();
+      win.hide();
+    }
+  });
   win.on('maximize', () => send('window:maximized', true));
   win.on('unmaximize', () => send('window:maximized', false));
 }
@@ -1408,12 +1558,12 @@ app.whenReady().then(() => {
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: '打开浪驰下载器', click: () => { if (win) { win.show(); win.focus(); } } },
       { type: 'separator' },
-      { label: '退出', click: () => app.quit() },
+      { label: '退出', click: () => { app._quitting = true; app.quit(); } },
     ]));
     tray.on('click', () => { if (win) { win.show(); win.focus(); } });
   } catch { /* tray optional */ }
 });
-app.on('window-all-closed', () => app.quit());
+app.on('window-all-closed', () => { if (!settings || !settings.closeToTray) app.quit(); });
 // 退出/更新重启前杀掉所有下载/解析子进程，防 yt-dlp 成孤儿在后台继续下（列表已没了还在下）
 function stopAllJobs() {
   for (const job of downloadJobs.values()) { job.stopped = true; if (job.proc) killTree(job.proc); }
@@ -1553,6 +1703,17 @@ ipcMain.handle('engine:update', async () => {
 });
 ipcMain.handle('update:check', (_e, manual) => checkForUpdate(manual));
 ipcMain.handle('update:apply', () => applyPendingUpdate());
+ipcMain.handle('proxy:detect', () => detectProxy(true));
+ipcMain.handle('proxy:test-youtube', () => testYoutube());
+ipcMain.handle('power:action', (_e, action) => {
+  if (action === 'quit') { app._quitting = true; stopAllJobs(); setTimeout(() => app.quit(), 300); return { ok: true }; }
+  if (process.platform !== 'win32') return { ok: false, error: '仅 Windows 支持' };
+  if (action === 'shutdown') spawn('shutdown.exe', ['/s', '/t', '0'], { windowsHide: true });
+  else if (action === 'sleep') {
+    spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0', '1', '0'], { windowsHide: true });
+  } else return { ok: false, error: '未知动作' };
+  return { ok: true };
+});
 ipcMain.on('window:minimize', () => win && win.minimize());
 ipcMain.on('window:maximize', () => {
   if (!win) return;

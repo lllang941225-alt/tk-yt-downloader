@@ -14,6 +14,7 @@
   </div>
   <div class="app-title">浪驰下载器<span class="ver" id="verText"></span></div>
   <div class="spacer"></div>
+  <button class="gear-btn" id="btnSettings" title="设置">⚙</button>
   <div class="theme-dots" id="themeDots"><span class="lbl">主题</span></div>
 </div>
 <div class="main">
@@ -89,8 +90,22 @@
     <div class="results" id="results"><div class="empty">还没有任务，贴链接点「提取」或「+ 粘贴URL」</div></div>
   </div>
   <div class="card">
-    <h3>保存与设置</h3>
-    <div class="hint">设置自动保存，下次打开还在</div>
+    <h3>日志</h3>
+    <div style="height:8px"></div>
+    <div class="log" id="log"></div>
+  </div>
+</div>
+<div class="settings-view" id="settingsView" style="display:none">
+  <div class="settings-head">
+    <button class="btn small" id="btnSettingsBack">← 返回</button>
+    <h2>设置</h2><span class="hint" style="margin:0">设置自动保存，下次打开还在</span>
+  </div>
+  <div class="seg settings-tabs">
+    <button data-stab="download" class="on">下载</button>
+    <button data-stab="network">网络</button>
+    <button data-stab="behavior">通知与行为</button>
+  </div>
+  <div class="card stab-panel" data-panel="download">
     <div class="row">
       <label class="f">保存文件夹</label>
       <input type="text" id="txtOut" class="grow">
@@ -111,20 +126,57 @@
         <input type="number" id="numFrag" min="1" max="16" value="8"></div>
       <div class="field"><label>同时下载</label>
         <input type="number" id="numConcurrent" min="1" max="10" value="3"></div>
-      <div class="field"><label>Cookies</label>
-        <select id="cmbCookies">
-          <option value="">不用</option><option value="chrome">chrome</option>
-          <option value="edge">edge</option><option value="firefox">firefox</option>
-          <option value="file">文件（cookies.txt）</option>
+      <div class="field"><label>速度限制</label>
+        <select id="cmbSpeedLimit">
+          <option value="">无限制</option><option value="1M">1 MB/s</option>
+          <option value="2M">2 MB/s</option><option value="5M">5 MB/s</option>
+          <option value="10M">10 MB/s</option>
         </select></div>
-      <div class="field"><label>代理</label>
-        <input type="text" id="txtProxy" placeholder="开 TUN 留空"></div>
-      <label class="switch-row"><input type="checkbox" id="chkAutoUpdate">自动检查更新</label>
+      <div class="field"><label>全部任务完成后</label>
+        <select id="cmbAfterAll">
+          <option value="none">无操作</option><option value="shutdown">关机</option>
+          <option value="sleep">休眠</option><option value="quit">退出程序</option>
+        </select></div>
+      <label class="switch-row"><input type="checkbox" id="chkAria2" checked>使用 Aria2 加速下载</label>
+      <label class="switch-row"><input type="checkbox" id="chkCover">下载封面图</label>
+      <label class="switch-row"><input type="checkbox" id="chkSubs">字幕自动下载</label>
+      <div class="field"><label>字幕语言</label>
+        <input type="text" id="txtSubLangs" value="en,zh-Hans" placeholder="en,zh-Hans"></div>
+      <label class="switch-row"><input type="checkbox" id="chkAutoStartUnfinished" checked>启动自动开始未完成任务</label>
+      <label class="switch-row"><input type="checkbox" id="chkAutoStartAdded" checked>任务添加后立即开始</label>
       <label class="switch-row"><input type="checkbox" id="chkRetry" checked>失败自动重试</label>
       <div class="field"><label>重试间隔（秒）</label>
         <input type="number" id="numRetryInterval" min="1" max="600" value="60"></div>
       <div class="field"><label>最多重试次数（0=不限，慎用）</label>
         <input type="number" id="numRetryMax" min="0" max="99" value="3"></div>
+    </div>
+    <div class="hint" style="margin-top:10px">Aria2 多线程加速，失败自动回退内置下载。全部任务完成后关机/休眠会先倒计时 30 秒，可取消。失败自动重试接着已下进度续传；手动暂停、取消、删除的不重试。</div>
+  </div>
+  <div class="card stab-panel" data-panel="network" style="display:none">
+    <h3>代理服务器设置</h3>
+    <div class="hint">自动检测会找系统代理和 v2rayN 的 10808/10809 端口；开 TUN 直连也能用。</div>
+    <div class="settings">
+      <label class="switch-row"><input type="radio" name="proxyMode" value="none">不使用代理</label>
+      <label class="switch-row"><input type="radio" name="proxyMode" value="auto" checked>自动检测</label>
+      <label class="switch-row"><input type="radio" name="proxyMode" value="custom">自定义代理</label>
+      <div class="field"><label>自定义代理地址</label>
+        <input type="text" id="txtProxy" placeholder="如 http://127.0.0.1:10809"></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn small primary" id="btnTestYoutube">YouTube 连接测试</button>
+      <span class="filter-count" id="proxyTestResult"></span>
+    </div>
+    <div style="height:16px"></div>
+    <h3>Cookies</h3>
+    <div class="settings">
+      <label class="switch-row"><input type="checkbox" id="chkCookiesAuto" checked>Cookies 自动获取</label>
+      <label class="switch-row"><input type="checkbox" id="chkChromeFirst" checked>Google Chrome 优先</label>
+      <div class="field"><label>Cookies 来源</label>
+        <select id="cmbCookies">
+          <option value="">不用</option><option value="chrome">chrome</option>
+          <option value="edge">edge</option><option value="firefox">firefox</option>
+          <option value="file">文件（cookies.txt）</option>
+        </select></div>
     </div>
     <div id="cookiesFileRow" style="display:none;margin-top:12px">
       <div class="row">
@@ -132,18 +184,31 @@
         <input type="text" id="txtCookiesFile" class="grow" readonly placeholder="还没选 cookies.txt 文件">
         <button class="btn small" id="btnPickCookies">选择 cookies.txt</button>
       </div>
-      <div class="hint" style="margin-top:8px">导出方法：Chrome 装扩展「Get cookies.txt LOCALLY」，打开 YouTube 页面点扩展图标导出 cookies.txt，再在这里选进来。选了文件就用它下载需登录/限制视频，关了浏览器也能下，不受 Chrome 锁文件影响。cookies.txt 含你的登录状态，别发给别人。</div>
+      <div class="hint" style="margin-top:8px">导出方法：Chrome 装扩展「Get cookies.txt LOCALLY」，打开 YouTube 页面点扩展图标导出 cookies.txt，再在这里选进来。cookies.txt 含你的登录状态，别发给别人。</div>
     </div>
-    <div class="hint" style="margin-top:10px">下载或解析失败后，隔上面秒数自动重试，下载接着已下的进度续传；手动暂停、取消、删除的不会重试。最多重试次数填 0 是不限次数，链接本身坏了会一直重试，慎用。</div>
-    <div class="row" style="margin-top:14px">
+  </div>
+  <div class="card stab-panel" data-panel="behavior" style="display:none">
+    <div class="settings">
+      <label class="switch-row"><input type="checkbox" id="chkNotifyDone" checked>任务完成弹出提示</label>
+      <label class="switch-row"><input type="checkbox" id="chkSoundDone">完成声音提示</label>
+      <label class="switch-row"><input type="checkbox" id="chkCloseTray">关闭到系统托盘</label>
+      <label class="switch-row"><input type="checkbox" id="chkAutoUpdate">自动检查更新</label>
+    </div>
+    <div class="row" style="margin-top:16px">
       <button class="btn small" id="btnUpdateEngine">更新内核</button>
       <button class="btn small" id="btnCheckUpdate">检查更新</button>
     </div>
   </div>
-  <div class="card">
-    <h3>日志</h3>
-    <div style="height:8px"></div>
-    <div class="log" id="log"></div>
+</div>
+<div class="modal-mask" id="powerModal">
+  <div class="modal">
+    <div class="modal-icon">⏻</div>
+    <h2 id="powerModalTitle">全部任务已完成</h2>
+    <div class="modal-notes" id="powerModalText"></div>
+    <div class="modal-btns">
+      <button class="btn" id="btnPowerCancel">取消</button>
+      <button class="btn primary" id="btnPowerNow">立即执行</button>
+    </div>
   </div>
 </div>
 <div class="statusbar"><span class="dot"></span><span id="statusText">就绪</span></div>

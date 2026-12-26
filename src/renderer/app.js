@@ -166,6 +166,20 @@ function collectSettings() {
     fragments: Math.max(1, Math.min(16, Number($('numFrag').value) || 4)),
     concurrentDownloads: Math.max(1, Math.min(10, Number($('numConcurrent').value) || 3)),
     proxy: $('txtProxy').value.trim(),
+    proxyMode: (document.querySelector('input[name=proxyMode]:checked') || {}).value || 'auto',
+    cookiesAuto: $('chkCookiesAuto').checked,
+    chromeFirst: $('chkChromeFirst').checked,
+    aria2: $('chkAria2').checked,
+    speedLimit: $('cmbSpeedLimit').value,
+    downloadCover: $('chkCover').checked,
+    downloadSubs: $('chkSubs').checked,
+    subLangs: $('txtSubLangs').value.trim() || 'en,zh-Hans',
+    autoStartUnfinished: $('chkAutoStartUnfinished').checked,
+    autoStartAdded: $('chkAutoStartAdded').checked,
+    afterAll: $('cmbAfterAll').value,
+    notifyDone: $('chkNotifyDone').checked,
+    soundDone: $('chkSoundDone').checked,
+    closeToTray: $('chkCloseTray').checked,
     cookiesBrowser: $('cmbCookies').value,
     cookiesFile: $('txtCookiesFile').value.trim(),
     autoUpdate: $('chkAutoUpdate').checked,
@@ -528,6 +542,54 @@ function upsertTasks(rows, state, opts = {}) {
 function concurrentLimit() {
   return Math.max(1, Math.min(10, Number($('numConcurrent').value) || settings.concurrentDownloads || 3));
 }
+let hadDownloadSession = false;
+let powerTimer = null;
+function notifyDone(t) {
+  if ($('chkSoundDone').checked) {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const o = ctx.createOscillator(); const g = ctx.createGain();
+      o.connect(g); g.connect(ctx.destination);
+      o.frequency.value = 880; g.gain.value = 0.08;
+      o.start(); o.stop(ctx.currentTime + 0.35);
+    } catch { /* ignore */ }
+  }
+  if ($('chkNotifyDone').checked && window.Notification) {
+    try {
+      if (Notification.permission === 'granted') {
+        new Notification('浪驰下载器：下载完成', { body: t.title });
+      } else if (Notification.permission !== 'denied') {
+        Notification.requestPermission().then((perm) => {
+          if (perm === 'granted') new Notification('浪驰下载器：下载完成', { body: t.title });
+        });
+      }
+    } catch { /* ignore */ }
+  }
+}
+function maybeAfterAll() {
+  const action = $('cmbAfterAll').value;
+  if (!hadDownloadSession || action === 'none' || powerTimer) return;
+  const busy = tasks.some((t) => ['downloading', 'waiting', 'parsing'].includes(t.state) ||
+    (t.state === 'failed' && t.retryCountdown > 0));
+  if (busy || activeDownloads.size) return;
+  hadDownloadSession = false;
+  const label = { shutdown: '关机', sleep: '休眠', quit: '退出程序' }[action];
+  let left = 30;
+  $('powerModalTitle').textContent = '全部任务已完成';
+  const render = () => {
+    $('powerModalText').textContent = `${left} 秒后自动${label}。不想执行点「取消」。`;
+  };
+  render();
+  $('powerModal').classList.add('show');
+  const stop = () => { clearInterval(powerTimer); powerTimer = null; $('powerModal').classList.remove('show'); };
+  $('btnPowerCancel').onclick = () => { stop(); writeLog(`已取消自动${label}`); };
+  $('btnPowerNow').onclick = () => { stop(); window.api.powerAction(action); };
+  powerTimer = setInterval(() => {
+    left--;
+    if (left <= 0) { stop(); window.api.powerAction(action); return; }
+    render();
+  }, 1000);
+}
 async function downloadOne(next) {
   // 主页/频道链接不整包下载：先提取成每条视频列表，条目与 job 一一绑定逐条下，
   // 进度/速度/状态在列表里逐条看得到（用户定的主页模式标准）。
@@ -538,6 +600,7 @@ async function downloadOne(next) {
     return;
   }
   activeDownloads.add(next);
+  hadDownloadSession = true;
   next.state = 'downloading';
   next.pauseRequested = false; next.deleteRequested = false;
   next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
@@ -561,10 +624,12 @@ async function downloadOne(next) {
   } else if (next.state === 'downloading') {
     next.state = 'done'; next.pct = 100;
     next.retryCount = 0;
+    notifyDone(next);
   }
   persistDone();
   renderTasks();
   runQueue(); // 空出一个并发位，补下一条
+  maybeAfterAll();
 }
 function runQueue() {
   const limit = concurrentLimit();
@@ -642,6 +707,7 @@ async function doExtract(urlsArg, opts) {
   tasks = tasks.filter((t) => t.state !== 'parsing');
   upsertTasks(r.rows, 'waiting', { notify: !!r.cached });
   if (extractAutoDownload) { extractAutoDownload = false; runQueue(); }
+  else if ($('chkAutoStartAdded').checked && r.rows.length) runQueue(); // 任务添加后立即开始
   (r.errors || []).forEach((e) => writeLog('提取失败：' + e));
   if (r.rows.length) {
     setStatus(`提取到 ${r.rows.length} 条${r.cached ? '（缓存）' : ''}，勾选后点「下载选中」${mode === 'home' ? '，浏览量/时间后台补齐中' : ''}`);
@@ -724,6 +790,22 @@ async function init() {
   $('cookiesFileRow').style.display = $('cmbCookies').value === 'file' ? 'block' : 'none';
 
   $('txtProxy').value = settings.proxy || '';
+  document.querySelectorAll('input[name=proxyMode]').forEach((r) => {
+    r.checked = r.value === (settings.proxyMode || 'auto');
+  });
+  $('chkCookiesAuto').checked = settings.cookiesAuto !== false;
+  $('chkChromeFirst').checked = settings.chromeFirst !== false;
+  $('chkAria2').checked = settings.aria2 !== false;
+  $('cmbSpeedLimit').value = settings.speedLimit || '';
+  $('chkCover').checked = !!settings.downloadCover;
+  $('chkSubs').checked = !!settings.downloadSubs;
+  $('txtSubLangs').value = settings.subLangs || 'en,zh-Hans';
+  $('chkAutoStartUnfinished').checked = settings.autoStartUnfinished !== false;
+  $('chkAutoStartAdded').checked = settings.autoStartAdded !== false;
+  $('cmbAfterAll').value = settings.afterAll || 'none';
+  $('chkNotifyDone').checked = settings.notifyDone !== false;
+  $('chkSoundDone').checked = !!settings.soundDone;
+  $('chkCloseTray').checked = !!settings.closeToTray;
   $('chkAutoUpdate').checked = settings.autoUpdate !== false;
   $('chkRetry').checked = settings.retryEnabled !== false;
   $('numRetryInterval').value = settings.retryIntervalSec || 60;
@@ -736,8 +818,41 @@ async function init() {
   reconcileJobs();
   setMode(settings.mode === 'home' ? 'home' : 'link');
   if ($('chkClipboard').checked) setClipboardWatch(true);
+  if ($('chkAutoStartUnfinished').checked) {
+    let resumed = 0;
+    tasks.forEach((t) => { if (t.state === 'paused') { t.state = 'waiting'; resumed++; } });
+    if (resumed) { writeLog(`启动自动开始 ${resumed} 条未完成任务`); renderTasks(); runQueue(); }
+  }
 
   $('btnClose').addEventListener('click', () => window.api.winClose());
+  $('btnSettings').addEventListener('click', () => {
+    document.querySelector('.main').style.display = 'none';
+    $('settingsView').style.display = 'flex';
+  });
+  $('btnSettingsBack').addEventListener('click', () => {
+    $('settingsView').style.display = 'none';
+    document.querySelector('.main').style.display = 'flex';
+  });
+  document.querySelectorAll('[data-stab]').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.querySelectorAll('[data-stab]').forEach((x) =>
+        x.classList.toggle('on', x === b));
+      document.querySelectorAll('[data-panel]').forEach((panel) => {
+        panel.style.display = panel.dataset.panel === b.dataset.stab ? 'block' : 'none';
+      });
+    });
+  });
+  $('btnTestYoutube').addEventListener('click', async () => {
+    await save(collectSettings());
+    $('btnTestYoutube').disabled = true;
+    $('proxyTestResult').textContent = '正在测试 YouTube 连接...';
+    const r = await window.api.testYoutube();
+    $('btnTestYoutube').disabled = false;
+    $('proxyTestResult').textContent = r.ok
+      ? `通了，延迟 ${r.ms}ms（${r.source}${r.proxy ? ' ' + r.proxy : ''}）`
+      : `不通（${r.source}${r.proxy ? ' ' + r.proxy : ''}）：${r.error}`;
+    writeLog('YouTube 连接测试：' + $('proxyTestResult').textContent);
+  });
   $('btnMin').addEventListener('click', () => window.api.winMinimize());
   $('btnMax').addEventListener('click', () => window.api.winMaximize());
   $('modeLink').addEventListener('click', () => setMode('link'));
@@ -865,10 +980,16 @@ async function init() {
     $('updateBanner').classList.remove('show'));
   for (const id of ['txtOut', 'cmbQuality', 'cmbFormat', 'numFrag', 'cmbCookies',
                     'txtProxy', 'chkAutoUpdate', 'chkRetry', 'numRetryInterval',
-                    'numRetryMax', 'cmbLimit', 'txtLinks']) {
+                    'numRetryMax', 'cmbLimit', 'txtLinks', 'numConcurrent',
+                    'chkCookiesAuto', 'chkChromeFirst', 'chkAria2', 'cmbSpeedLimit',
+                    'chkCover', 'chkSubs', 'txtSubLangs', 'chkAutoStartUnfinished',
+                    'chkAutoStartAdded', 'cmbAfterAll', 'chkNotifyDone',
+                    'chkSoundDone', 'chkCloseTray']) {
     $(id).addEventListener('change', queueSave);
     $(id).addEventListener('input', queueSave);
   }
+  document.querySelectorAll('input[name=proxyMode]').forEach((r) =>
+    r.addEventListener('change', queueSave));
   $('cmbQuality').addEventListener('change', renderTasks);
   $('cmbFormat').addEventListener('change', renderTasks);
 
