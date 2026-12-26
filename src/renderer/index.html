@@ -48,8 +48,14 @@
       <button class="btn small" id="btnSelNone">反选</button>
     </div>
     <div class="row" id="filterRow" style="display:none;margin-top:12px">
-      <label class="f">最低浏览量</label>
-      <input type="text" id="txtMinViews" placeholder="如 100000，留空不限" style="width:170px">
+      <label class="f">排序</label>
+      <select id="cmbSort">
+        <option value="default">默认顺序</option>
+        <option value="views-desc">浏览量从高到低</option>
+        <option value="views-asc">浏览量从低到高</option>
+        <option value="newest">最新</option>
+        <option value="oldest">最旧</option>
+      </select>
       <label class="f">时间范围</label>
       <select id="cmbTimeRange">
         <option value="0">全部</option><option value="7">最近7天</option>

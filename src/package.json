@@ -1,5 +1,5 @@
 {
-  "description": "浪驰下载器：TikTok / YouTube 视频下载（yt-dlp 内核，提取预览、主页批量、浏览量/时间筛选、在线更新）",
+  "description": "浪驰下载器：TikTok / YouTube 视频下载（yt-dlp 内核，提取预览、主页批量、浏览量/时间排序、在线更新）",
   "devDependencies": {
     "electron": "38.2.0"
   },
@@ -10,5 +10,5 @@
   "scripts": {
     "start": "electron ."
   },
-  "version": "5.0.14"
+  "version": "5.0.15"
 }

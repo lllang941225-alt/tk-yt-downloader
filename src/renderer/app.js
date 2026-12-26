@@ -185,7 +185,7 @@ function setMode(m) {
   $('filterRow').style.display = m === 'home' ? 'flex' : 'none';
   if (m === 'home') {
     $('linksTitle').textContent = '主页 / 播放列表链接（贴一个主页或播放列表链接）';
-    $('extractHint').textContent = '点「提取」列出条目，可按浏览量和时间筛选，勾选后批量下载';
+    $('extractHint').textContent = '点「提取」列出条目，可按浏览量/时间排序、按时间范围筛选，勾选后批量下载';
   } else {
     $('linksTitle').textContent = '视频链接（一行一条，分享整段文字直接粘）';
     $('extractHint').textContent = '先点「提取」看标题/封面，确认没贴错再下；赶时间也可以直接下载';
@@ -256,17 +256,38 @@ function visibleTasks() {
     ? (t.state === 'done' || t.state === 'skipped')
     : !(t.state === 'done' || t.state === 'skipped'));
   if (mode === 'home' && tab === 'active') {
-    const mvText = $('txtMinViews').value.replace(/[,，\s]/g, '');
-    const minViews = /^\d+$/.test(mvText) ? Number(mvText) : 0;
     const days = Number($('cmbTimeRange').value) || 0;
     const cutoff = Date.now() - days * 86400000;
     const before = list.length;
     list = list.filter((t) => {
       if (t.state !== 'waiting' && t.state !== 'parsing') return true;
-      if (minViews > 0 && t.views != null && t.views < minViews) return false;
       if (days > 0 && t.uploadDate && new Date(t.uploadDate).getTime() < cutoff) return false;
       return true;
     });
+    // v5.0.15：浏览量不用手动输入门槛，点排序直接重排；勾选状态在任务对象上，重排不丢。
+    // 未知浏览量/日期排最后；同值保持原提取顺序。
+    const sortBy = $('cmbSort').value;
+    if (sortBy !== 'default') {
+      const dateVal = (t) => {
+        const n = t.uploadDate ? new Date(t.uploadDate).getTime() : NaN;
+        return Number.isFinite(n) ? n : null;
+      };
+      list = list.map((t, i) => [t, i]).sort(([a, ai], [b, bi]) => {
+        let av; let bv; let dir = 1;
+        if (sortBy === 'views-desc' || sortBy === 'views-asc') {
+          av = typeof a.views === 'number' ? a.views : null;
+          bv = typeof b.views === 'number' ? b.views : null;
+          dir = sortBy === 'views-desc' ? -1 : 1;
+        } else {
+          av = dateVal(a); bv = dateVal(b);
+          dir = sortBy === 'newest' ? -1 : 1;
+        }
+        if (av == null && bv == null) return ai - bi;
+        if (av == null) return 1;
+        if (bv == null) return -1;
+        return av === bv ? ai - bi : (av - bv) * dir;
+      }).map(([t]) => t);
+    }
     $('filterCount').textContent = `符合 ${list.length} / 共 ${before} 条`;
   }
   const q = $('txtSearch').value.trim().toLowerCase();
@@ -709,7 +730,7 @@ async function init() {
   $('btnSelNone').addEventListener('click', () => {
     visibleTasks().forEach((t) => { t.checked = t.checked === false; }); renderTasks();
   });
-  $('txtMinViews').addEventListener('input', renderTasks);
+  $('cmbSort').addEventListener('change', renderTasks);
   $('cmbTimeRange').addEventListener('change', renderTasks);
   $('cmbCookies').addEventListener('change', () => {
     $('cookiesFileRow').style.display = $('cmbCookies').value === 'file' ? 'block' : 'none';
