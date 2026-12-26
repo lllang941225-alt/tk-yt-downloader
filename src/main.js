@@ -940,7 +940,7 @@ function runElevatorExe(exePath, browser, cipherBuf) {
     p.on('close', (code) => {
       clearTimeout(timer);
       if (code === 0 && out.trim()) resolve(Buffer.from(out.trim(), 'base64'));
-      else reject(new Error(`langchi-elevator 退出码 ${code}：${err.trim().slice(0, 500) || '无输出'}`));
+      else reject(new Error(`langchi-elevator 退出码 ${code}：${err.trim().slice(0, 900) || '无输出'}`));
     });
   });
 }
@@ -990,6 +990,9 @@ ${g.edgeLayout ? '  int P1(); int P2(); int P3();\n' : ''}  int RunRecoveryCRXEl
 }
 public static class LangchiElevator {
   [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr reserved, uint coInit);
+  [DllImport("ole32.dll")] static extern int CoInitializeSecurity(IntPtr secDesc,
+    int authSvcCount, IntPtr authSvc, IntPtr reserved, uint authnLevel,
+    uint impLevel, IntPtr authInfo, uint capabilities, IntPtr reserved3);
   [DllImport("ole32.dll")] static extern int CoCreateInstance(ref Guid clsid,
     IntPtr outer, uint clsContext, ref Guid iid, out IntPtr instance);
   [DllImport("ole32.dll")] static extern int CoSetProxyBlanket(IntPtr proxy,
@@ -999,11 +1002,18 @@ public static class LangchiElevator {
   [DllImport("oleaut32.dll")] static extern uint SysStringByteLen(IntPtr bstr);
   [DllImport("oleaut32.dll")] static extern void SysFreeString(IntPtr bstr);
   static string TryOne(object obj, byte[] cipher, bool isNew) {
-    IntPtr unk = Marshal.GetIUnknownForObject(obj);
+    // Blanket on the IElevator interface proxy, NOT IUnknown (Chromium sets
+    // it on elevator.Get()); on IUnknown the impersonation level never
+    // reaches the service and user-context DPAPI fails 0x8004A003.
+    IntPtr iface = Marshal.GetComInterfaceForObject(obj,
+      isNew ? typeof(IElevatorNew) : typeof(IElevatorOld));
+    int hrBlanket;
     try {
-      // RPC_C_AUTHN_DEFAULT/AUTHZ_DEFAULT, PKT_PRIVACY, IMPERSONATE, DYNAMIC_CLOAKING
-      CoSetProxyBlanket(unk, 0xffffffff, 0xffffffff, new IntPtr(-1), 6, 3, IntPtr.Zero, 0x40);
-    } finally { Marshal.Release(unk); }
+      CoSetProxyBlanket(iface, 0xffffffff, 0xffffffff, new IntPtr(-1), 6, 3, IntPtr.Zero, 0x40);
+      hrBlanket = 0;
+    } finally { Marshal.Release(iface); }
+    Console.Error.WriteLine("diag cipherLen=" + cipher.Length +
+      " blanketSet=1");
     IntPtr inBstr = SysAllocStringByteLen(cipher, (uint)cipher.Length);
     IntPtr outBstr = IntPtr.Zero; uint lastError = 0; int hr;
     try {
@@ -1022,6 +1032,8 @@ public static class LangchiElevator {
   public static string Decrypt(string clsid, byte[] cipher) {
     // Elevation Service 是进程外 COM 服务器，显式 CLSCTX_LOCAL_SERVER 创建
     CoInitializeEx(IntPtr.Zero, 0x2);
+    CoInitializeSecurity(IntPtr.Zero, -1, IntPtr.Zero, IntPtr.Zero, 6, 3,
+      IntPtr.Zero, 0x40, IntPtr.Zero);
     Guid clsidGuid = new Guid(clsid);
     Guid iidUnknown = new Guid("00000000-0000-0000-C000-000000000046");
     IntPtr unkPtr;
@@ -1148,7 +1160,10 @@ async function prepareBrowserCookies() {
       stage = 'Elevation Service 解 app-bound 主密钥（v20）';
       try {
         const blob = Buffer.from(appBoundEnc, 'base64');
-        const cipher = blob.slice(0, 4).toString('latin1') === 'APPB' ? blob.slice(4) : blob;
+        const hasAppb = blob.slice(0, 4).toString('latin1') === 'APPB';
+        const cipher = hasAppb ? blob.slice(4) : blob;
+        log(`app-bound 密文诊断：blob ${blob.length} 字节，APPB 前缀${hasAppb ? '有（已剥）' : '无'}，` +
+          `送 DecryptData ${cipher.length} 字节，头4字节 ${cipher.slice(0, 4).toString('hex')}`);
         appBoundKey = await elevatorDecrypt(browser, cipher);
         if (appBoundKey.length !== 32) {
           appBoundErr = `解出的主密钥长度 ${appBoundKey.length} 不是 32 字节`;

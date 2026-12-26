@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.24（Electron 版）
+# 浪驰下载器 v5.0.25（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.24.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.25.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + QuickJS，约 110MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -31,6 +31,10 @@ v5 之后的新版本在软件内在线更新。
 
 - 无代码签名，首次打开 Windows SmartScreen 可能拦截，点「更多信息 → 仍要运行」。
 - 批量扒主页别太猛，防平台限流。
+
+## v5.0.25 Cookies 解密模拟级别修复
+
+- 安装目录副本调用后仍报 0x8004A003（用户上下文 DPAPI 解不开）：对照 Chromium 源码，CoSetProxyBlanket 必须设在 IElevator 接口代理上（elevator.Get()），此前设在 IUnknown 代理上，IMPERSONATE 模拟级别没传到 Elevation Service，服务无法以调用用户身份解 DPAPI。exe 与 PowerShell 兜底都改到接口代理，并加 CoInitializeSecurity（PKT_PRIVACY+IMPERSONATE+DYNAMIC_CLOAKING）；日志加密文长度/APPB 前缀/头字节诊断（不打密钥值）。更新后安装目录里的旧副本会自动换新（哈希比对），可能再弹一次 UAC，点「是」。
 
 ## v5.0.24 Cookies 解密路径校验修复
 
