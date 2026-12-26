@@ -1162,8 +1162,15 @@ async function prepareBrowserCookies() {
         const blob = Buffer.from(appBoundEnc, 'base64');
         const hasAppb = blob.slice(0, 4).toString('latin1') === 'APPB';
         const cipher = hasAppb ? blob.slice(4) : blob;
+        let chromeVer = '';
+        try {
+          const dir = browserInstallDir(browser);
+          chromeVer = fs.readdirSync(dir).filter((n) => /^\d+\.\d+/.test(n)).sort().pop() || '';
+        } catch { /* 忽略 */ }
         log(`app-bound 密文诊断：blob ${blob.length} 字节，APPB 前缀${hasAppb ? '有（已剥）' : '无'}，` +
-          `送 DecryptData ${cipher.length} 字节，头4字节 ${cipher.slice(0, 4).toString('hex')}`);
+          `送 DecryptData ${cipher.length} 字节，头4字节 ${cipher.slice(0, 4).toString('hex')}，` +
+          `LocalState=${path.join(userDataDir, 'Local State')}，浏览器版本目录=${chromeVer || '未知'}，` +
+          `进程架构=${process.arch}`);
         appBoundKey = await elevatorDecrypt(browser, cipher);
         if (appBoundKey.length !== 32) {
           appBoundErr = `解出的主密钥长度 ${appBoundKey.length} 不是 32 字节`;
