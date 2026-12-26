@@ -195,7 +195,15 @@ function findFile(dir, name) {
   return null;
 }
 
-async function ensureEngine() {
+let ensureEnginePromise = null;
+function ensureEngine() {
+  // 单飞：多条并发下载/提取共用同一次引擎准备，不重复下载/解压、不互相覆盖状态栏
+  if (!ensureEnginePromise) {
+    ensureEnginePromise = ensureEngineInner().finally(() => { ensureEnginePromise = null; });
+  }
+  return ensureEnginePromise;
+}
+async function ensureEngineInner() {
   const p = enginePaths();
   fs.mkdirSync(binDir(), { recursive: true });
   if (!fs.existsSync(p.ytDlp)) {
@@ -256,7 +264,7 @@ async function ensureEngine() {
       fs.rmSync(zip, { force: true });
     }
   } catch (e) { log('PO Token 组件下载失败（不影响普通下载）：' + e.message); }
-  status('就绪');
+  // 不在这里发「就绪」：调用方正在解析/下载时状态栏会被误导成空闲（v5.0.27）
   return enginePaths();
 }
 
@@ -499,7 +507,15 @@ function killTree(proc) {
 function runYtDlp(args, jobKey, timeoutMs, streamOpts = {}) {
   return new Promise((resolve) => {
     const p = enginePaths();
-    const proc = spawn(p.ytDlp, args, { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    const t0 = Date.now();
+    if (jobKey) log(`解析开始：${jobKey}（硬超时 ${Math.round((streamOpts.idleMs || timeoutMs || 0) / 1000)} 秒）`);
+    let proc;
+    try {
+      proc = spawn(p.ytDlp, args, { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    } catch (e) {
+      if (jobKey) log(`解析结束：${jobKey} 启动失败 ${e.message}`);
+      return resolve({ code: -1, out: '', err: String(e.message), timedOut: false });
+    }
     if (jobKey) {
       const job = extractJobs.get(jobKey) || { cancelled: false };
       job.proc = proc;
@@ -513,6 +529,7 @@ function runYtDlp(args, jobKey, timeoutMs, streamOpts = {}) {
       clearTimeout(timer);
       timer = setTimeout(() => {
         timedOut = true;
+        if (jobKey) log(`解析超时：${jobKey} 已用 ${Math.round((Date.now() - t0) / 1000)} 秒，杀进程走自动重试`);
         killTree(proc);
         // taskkill 后 close 应触发；兜底再等 3 秒直接结算，防进程杀不掉又卡住
         setTimeout(() => finish(-2), 3000);
@@ -523,6 +540,7 @@ function runYtDlp(args, jobKey, timeoutMs, streamOpts = {}) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (jobKey) log(`解析结束：${jobKey} 用时 ${Math.round((Date.now() - t0) / 1000)} 秒${timedOut ? '（超时）' : ''}`);
       resolve({ code, out, err: timedOut ? `LANGCHI_TIMEOUT ${err}` : err, timedOut });
     }
     proc.stdout.setEncoding('utf8'); proc.stderr.setEncoding('utf8');
@@ -1134,7 +1152,18 @@ function copyLockedFile(src, dst) {
   })();
 }
 
-async function prepareBrowserCookies() {
+let prepareCookiesPromise = null;
+function prepareBrowserCookies() {
+  // 单飞：并发下载曾同时现读、同时写同一 cookies-db-copy.sqlite 互相踩（日志现读出现两次），
+  // 还可能把主进程卡在同步文件操作上让超时计时器失效。并发调用共用同一次现读。
+  if (!prepareCookiesPromise) {
+    prepareCookiesPromise = prepareBrowserCookiesInner()
+      .catch(() => false)
+      .finally(() => { prepareCookiesPromise = null; });
+  }
+  return prepareCookiesPromise;
+}
+async function prepareBrowserCookiesInner() {
   if (process.platform !== 'win32') return false;
   const browser = effectiveCookiesBrowser();
   if (browser !== 'chrome' && browser !== 'edge') return false;
@@ -1258,6 +1287,17 @@ async function prepareBrowserCookies() {
 }
 
 async function extract(urls, limit, mode, force, opts = {}) {
+  // 整体硬上限：准备阶段（引擎/代理/Cookies）任一步卡住也不能无限等，
+  // 超时按失败返回，界面转失败走自动重试（v5.0.27）。
+  return Promise.race([
+    extractInner(urls, limit, mode, force, opts),
+    new Promise((resolve) => setTimeout(() => {
+      log('提取整体超时（准备或解析卡住），按失败处理走自动重试');
+      resolve({ rows: [], errors: ['解析超时（网络不通或被限流），确认代理/TUN 开着，等自动重试'] });
+    }, (mode === 'home' ? 30 * 60 : 90) * 1000)),
+  ]);
+}
+async function extractInner(urls, limit, mode, force, opts = {}) {
   await ensureEngine();
   await detectProxy(false);
   await prepareBrowserCookies();
@@ -1396,7 +1436,16 @@ function download(links, mode, limit, _opts = {}) {
   return new Promise(async (resolve) => {
     links = dedupeUrls(mode === 'home' ? links.map(normalizeHomeUrl) : links);
     const jobKey = links[0] || '';
-    if (downloadJobs.has(jobKey)) return resolve({ ok: false, error: '这条正在下载中' });
+    // 重复启动同条目不报冲突：旧 job（尤其清空/删除后没释放的）直接杀掉释放，新任务接管。
+    for (const [k, old] of [...downloadJobs]) {
+      if (k === jobKey || urlKey(k) === urlKey(jobKey)) {
+        old.stopped = true;
+        if (old.watchdog) clearInterval(old.watchdog);
+        if (old.proc) killTree(old.proc);
+        downloadJobs.delete(k);
+        log('同条目旧下载任务已停止释放，重新开始：' + jobKey);
+      }
+    }
     if (!links.length) return resolve({ ok: false, error: '没有要下载的链接' });
     // 先登记 job 再做准备（引擎/Cookies 要等几秒）：这期间用户删条目/暂停，
     // stopDownload 能找到 job 标 stopped，准备完检查到就不再 spawn，防孤儿下载。
@@ -1420,7 +1469,15 @@ function download(links, mode, limit, _opts = {}) {
     await detectProxy(false);
     await prepareBrowserCookies();
     if (abortIfStopped()) return;
-    fs.mkdirSync(settings.outputDir, { recursive: true });
+    // 保存文件夹可能是移动硬盘/网络盘：同步 mkdir 卡住会冻住主进程、看门狗永不触发，
+    // 改异步 + 10 秒超时，失败也继续（yt-dlp 自己会报错进日志）。
+    try {
+      await Promise.race([
+        fs.promises.mkdir(settings.outputDir, { recursive: true }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('创建保存文件夹超时')), 10000)),
+      ]);
+    } catch (e) { log('保存文件夹准备异常（继续下载）：' + e.message); }
+    if (abortIfStopped()) return;
     const batchFile = path.join(userData(),
       'links_' + require('crypto').createHash('sha1').update(jobKey).digest('hex').slice(0, 12) + '.txt');
     fs.writeFileSync(batchFile, links.join('\n'), 'utf8');
@@ -1467,15 +1524,25 @@ function download(links, mode, limit, _opts = {}) {
     status('下载中...');
     const proc = spawn(p.ytDlp, args, { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
     job.proc = proc;
+    const dlSpawnAt = Date.now();
+    log(`下载进程已启动：${jobKey}`);
     // 卡死看门狗：90 秒没有任何输出（速度为 0/连接挂住）判定卡死，杀掉走自动重试；
     // 合并阶段本来就安静，阈值放宽到 300 秒，免得误杀大文件合并。
     job.watchdog = setInterval(() => {
       if (job.stopped) return;
+      // 解析阶段绝对上限：spawn 后 120 秒还没开始下文件（无 Destination/进度），
+      // 不管有没有零星输出都判定卡死杀掉重试（v5.0.27，防一直「解析中」）。
+      if (!job.merging && !job.lastDestination && !job.completed &&
+          Date.now() - dlSpawnAt > 120000) {
+        job.stalled = true; job.sawError = true; job.lastError = 'LANGCHI_TIMEOUT';
+        log('解析阶段超过 120 秒还没开始下载，判定卡死，杀掉进程等自动重试...');
+        clearInterval(job.watchdog); killTree(proc); return;
+      }
       const limit = job.merging ? 300000 : 90000;
       if (Date.now() - job.lastActivity > limit) {
         job.stalled = true; job.sawError = true; job.lastError = 'LANGCHI_STALL';
         log('下载长时间无进度，判定卡死，杀掉进程等自动重试...');
-        killTree(proc);
+        clearInterval(job.watchdog); killTree(proc);
       }
     }, 5000);
     let buf = '';
@@ -1490,13 +1557,13 @@ function download(links, mode, limit, _opts = {}) {
     proc.stdout.on('data', onData);
     proc.stderr.on('data', onData);
     proc.on('error', (e) => {
-      downloadJobs.delete(jobKey);
+      if (downloadJobs.get(jobKey) === job) downloadJobs.delete(jobKey);
       if (job.watchdog) clearInterval(job.watchdog);
       send('download:done', { url: jobKey, stopped: false, error: e.message });
       resolve({ ok: false, error: e.message });
     });
     proc.on('close', async (code) => {
-      downloadJobs.delete(jobKey);
+      if (downloadJobs.get(jobKey) === job) downloadJobs.delete(jobKey);
       if (job.watchdog) clearInterval(job.watchdog);
       const stopped = job.stopped, dlStalled = job.stalled, dlSkipped = job.skipped,
         dlSawError = job.sawError, dlLastError = job.lastError, dlCompleted = job.completed,
@@ -1624,11 +1691,20 @@ function handleDlLine(line, job) {
 }
 
 function stopDownload(url) {
-  const jobs = url ? [downloadJobs.get(url)].filter(Boolean) : [...downloadJobs.values()];
-  for (const job of jobs) {
+  // 清空/删除/停止必须杀干净并立即释放占用：旧版只标 stopped 等进程 close 才删，
+  // 进程卡住/准备阶段卡住时 job 一直占着，重新提取报「这条正在下载中」（v5.0.27）。
+  // url 形式可能不同（watch/youtu.be），按视频 ID 匹配一并停。
+  let n = 0;
+  for (const [k, job] of [...downloadJobs]) {
+    if (url && k !== url && urlKey(k) !== urlKey(url)) continue;
     job.stopped = true;
+    if (job.watchdog) clearInterval(job.watchdog);
     if (job.proc) killTree(job.proc);
+    downloadJobs.delete(k);
+    n++;
   }
+  if (n) log(`已停止并释放 ${n} 个下载任务${url ? '：' + url : ''}`);
+  return { ok: true, stopped: n };
 }
 
 async function updateEngine() {
@@ -1739,8 +1815,14 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => { if (!settings || !settings.closeToTray) app.quit(); });
 // 退出/更新重启前杀掉所有下载/解析子进程，防 yt-dlp 成孤儿在后台继续下（列表已没了还在下）
 function stopAllJobs() {
-  for (const job of downloadJobs.values()) { job.stopped = true; if (job.proc) killTree(job.proc); }
+  for (const job of downloadJobs.values()) {
+    job.stopped = true;
+    if (job.watchdog) clearInterval(job.watchdog);
+    if (job.proc) killTree(job.proc);
+  }
+  downloadJobs.clear();
   for (const job of extractJobs.values()) { job.cancelled = true; if (job.proc) killTree(job.proc); }
+  extractJobs.clear();
 }
 app.on('before-quit', stopAllJobs);
 
@@ -1863,11 +1945,16 @@ ipcMain.handle('download:start', (_e, { links, mode, limit, opts }) => download(
 ipcMain.handle('download:stop', (_e, url) => stopDownload(url));
 ipcMain.handle('download:list', () => [...downloadJobs.keys()]);
 ipcMain.handle('extract:cancel', (_e, url) => {
-  const job = extractJobs.get(url) || { cancelled: false };
-  job.cancelled = true;
-  extractJobs.set(url, job);
-  if (job.proc) killTree(job.proc);
-  return { ok: true };
+  let n = 0;
+  for (const [k, job] of [...extractJobs]) {
+    if (url && k !== url && urlKey(k) !== urlKey(url)) continue;
+    job.cancelled = true;
+    if (job.proc) killTree(job.proc);
+    extractJobs.delete(k);
+    n++;
+  }
+  if (n) log(`已取消并释放 ${n} 个解析任务${url ? '：' + url : ''}`);
+  return { ok: true, stopped: n };
 });
 ipcMain.handle('clipboard:read', () => clipboard.readText());
 ipcMain.handle('engine:update', async () => {

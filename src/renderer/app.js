@@ -684,7 +684,14 @@ async function doExtract(urlsArg, opts) {
     setStatus(`正在解析：还剩 ${left}/${urls.length} 条 · 已用 ${Math.round((Date.now() - t0) / 1000)} 秒（单条 60 秒超时自动重试）`);
     if (left) renderTasks(); // 刷新每条的已用秒数
   }, 1000);
-  const r = await window.api.extract(urls, limit, mode, !!(opts && opts.force), { useSourceCookies: !!(opts && opts.useSourceCookies) });
+  // 界面侧硬超时：主进程万一卡住，75 秒（主页流式放宽）后条目转失败走自动重试，
+  // 不再一直「解析中」+状态栏就绪对不上（v5.0.27）。
+  const r = await Promise.race([
+    window.api.extract(urls, limit, mode, !!(opts && opts.force), { useSourceCookies: !!(opts && opts.useSourceCookies) }),
+    new Promise((resolve) => setTimeout(() => resolve({ ok: true, rows: [],
+      errors: ['解析超时（网络不通或被限流），确认代理/TUN 开着，等自动重试'] }),
+      mode === 'home' ? 30 * 60 * 1000 : 75000)),
+  ]);
   clearInterval(tick);
   $('btnExtract').disabled = false;
   $('btnExtract').textContent = '提 取';
@@ -703,6 +710,11 @@ async function doExtract(urlsArg, opts) {
   for (const row of r.rows) {
     const t = findTask({ url: row.url });
     if (t) t.retryCount = 0;
+  }
+  // 还停在解析中的占位条目 = 这条没解析出来：转失败排自动重试，别直接删掉装没事
+  for (const t of tasks.filter((x) => x.state === 'parsing' && urls.includes(x.url))) {
+    t.failReason = (r.errors && r.errors[0]) || '解析失败';
+    if (!scheduleRetry(t, 'parse')) t.state = 'failed';
   }
   tasks = tasks.filter((t) => t.state !== 'parsing');
   upsertTasks(r.rows, 'waiting', { notify: !!r.cached });
