@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.12（Electron 版）
+# 浪驰下载器 v5.0.13（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.12.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.13.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + QuickJS，约 110MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -17,7 +17,7 @@
 - 主页模式按最低浏览量 + 时间范围（最近7/30/90/180天/一年）筛选
 - 逐条进度/速度、已下过自动跳过、失败标记
 - 保存文件夹更改/打开；清晰度、格式、分片并发、代理设置
-- Cookies 默认不用（老用户当前是 chrome 的升级后自动迁移成不用并保存）；需要登录/年龄限制的视频可改回 chrome，并关掉 Chrome 再下。解析/下载先不用 Cookies，带 Cookies 时读不到 Cookie 库会自动降级
+- Cookies 默认不用（老用户当前是 chrome 的升级后自动迁移成不用并保存）；需要登录/年龄限制的视频可改回 chrome：每次下载前现读 Chrome 最新登录状态（含 v20 app-bound 解密，经浏览器 Elevation Service），不用导入 cookies.txt、不会过期，Chrome 开着也能读；读不到自动降级并在日志写清卡在哪一步，这时再用「文件」导入 cookies.txt。解析/下载先不用 Cookies，带 Cookies 时读不到 Cookie 库会自动降级
 - 更新内核（一键升级 yt-dlp）；在线更新（启动自动检查可关，更新保留设置和下载记录）
 
 ## 老用户（PowerShell 版 v4.x）
@@ -85,7 +85,7 @@ v5 之后的新版本在软件内在线更新。
 - PO Token：集成 bgutil-ytdlp-pot-provider 插件+生成脚本（首次运行自动下载约 14MB，脚本用 Electron 自带 Node 跑），YouTube 下载/解析自动带 PO Token 过机器人验证，不依赖登录。
 - Chrome/Edge Cookie 复制加强：PowerShell 共享读复制锁库，失败再试 esentutl 卷影复制；日志写清卡在哪一步（复制/DPAPI/v20 解不开计数）；多 Profile 取最新库。
 
-## v5.0.12 更新失败修复
+## v5.0.13 更新失败修复
 
 - 修复在线更新报错「更新包含不安全的路径: renderer/」：更新器以前把 zip 里的目录条目当不安全路径拒绝，现在允许目录条目（只建文件夹，仍防 ../ 穿越）。
 - 本版更新包打包时不写目录条目、只写文件条目，装着旧更新器的 v5.0.11 也能直接在软件内升上来，不用重新下载整包。

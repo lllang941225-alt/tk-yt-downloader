@@ -618,12 +618,14 @@ async function extractTiktokDirect(url) {
   } catch { return null; }
 }
 
-// Chrome/Edge Cookie 自行复制解密（借思路自己实现）：共享读复制 Cookies 数据库
-// + DPAPI 解主密钥 + AES-256-GCM 解 v10 cookie，写成 cookies.txt 用。
-// Chrome 开着锁库也不怕；app-bound v20 能解多少算多少，失败降级原有链。
+// Chrome/Edge Cookie 自行复制解密（借思路自己实现）：共享读复制 Cookies 数据库，
+// v10 用 DPAPI 主密钥、v20 app-bound 用浏览器 Elevation Service COM 接口
+// (IElevator::DecryptData) 解 app_bound_encrypted_key，AES-256-GCM 解 cookie，
+// 写成 cookies.txt 用。每次下载前现读最新登录状态，所以不过期；
+// Chrome 开着锁库也不怕。失败降级原有链，日志分步写清卡在哪。
 const browserCookiesFile = () => path.join(userData(), 'cookies-browser.txt');
 let browserCookiesAt = 0;
-function decryptCookieValue(buf, key) {
+function decryptCookieValue(buf, key, hostKey) {
   const crypto = require('crypto');
   if (!buf || !buf.length) return '';
   const prefix = buf.slice(0, 3).toString('latin1');
@@ -633,7 +635,122 @@ function decryptCookieValue(buf, key) {
   const tag = buf.slice(buf.length - 16);
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
   decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(cipher), decipher.final()]).toString('utf8');
+  let plain = Buffer.concat([decipher.update(cipher), decipher.final()]);
+  // 新版 Chrome cookie 明文前 32 字节是 SHA256(host_key) 域名校验前缀，要剥掉
+  if (hostKey && plain.length > 32 &&
+      plain.slice(0, 32).equals(crypto.createHash('sha256').update(hostKey).digest())) {
+    plain = plain.slice(32);
+  }
+  return plain.toString('utf8');
+}
+
+// App-Bound 主密钥：Local State 的 app_bound_encrypted_key（去 APPB 前缀）
+// 交给浏览器 Elevation Service 的 IElevator::DecryptData 解。GUID 为公开资料
+// （Chromium elevation_service IDL / 各浏览器注册表）：Chrome CLSID
+// 708860E0-F641-4611-8895-7D867DD3675B，IElevator2 IID
+// 1BF5208B-295F-4992-B5F4-3A9BB6494838、旧 IElevator IID
+// 463ABECF-410D-407F-8AF5-0DF35A005CC8；Edge CLSID
+// 1FCBE96C-1697-43AF-9140-2897C7C69767，IElevator2 IID
+// 8F7B6792-784D-4047-845D-1782EFBEF205、旧 IID
+// C9C2B807-7731-4F34-81B7-44FF7779522B（Edge 接口链多 3 个占位方法，
+// DecryptData 在 vtable 第 8 槽，Chrome 在第 5 槽）。
+// 注意：服务可能校验调用方路径（只认浏览器安装目录），被拒时返回 HRESULT，
+// 日志写清并降级，不影响其它下载路。
+const ELEVATOR_GUIDS = {
+  chrome: {
+    clsid: '708860E0-F641-4611-8895-7D867DD3675B',
+    iids: ['1BF5208B-295F-4992-B5F4-3A9BB6494838',
+           '463ABECF-410D-407F-8AF5-0DF35A005CC8'],
+    edgeLayout: false,
+  },
+  edge: {
+    clsid: '1FCBE96C-1697-43AF-9140-2897C7C69767',
+    iids: ['8F7B6792-784D-4047-845D-1782EFBEF205',
+           'C9C2B807-7731-4F34-81B7-44FF7779522B'],
+    edgeLayout: true,
+  },
+};
+function elevatorDecrypt(browser, cipherBuf) {
+  const g = ELEVATOR_GUIDS[browser];
+  // C# 经 PowerShell Add-Type 编译调用 COM；密文/明文是字节型 BSTR
+  // (SysAllocStringByteLen)，不能用普通字符串封送。
+  const cs = `
+using System;
+using System.Runtime.InteropServices;
+[ComImport, Guid("${g.iids[0]}"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IElevatorNew {
+${g.edgeLayout ? '  int P1(); int P2(); int P3();\n' : ''}  int RunRecoveryCRXElevated(IntPtr a, IntPtr b, IntPtr c, IntPtr d, uint e, out IntPtr f);
+  int EncryptData(int level, IntPtr plaintext, out IntPtr ciphertext, out uint lastError);
+  int DecryptData(IntPtr ciphertext, out IntPtr plaintext, out uint lastError);
+}
+[ComImport, Guid("${g.iids[1]}"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IElevatorOld {
+${g.edgeLayout ? '  int P1(); int P2(); int P3();\n' : ''}  int RunRecoveryCRXElevated(IntPtr a, IntPtr b, IntPtr c, IntPtr d, uint e, out IntPtr f);
+  int EncryptData(int level, IntPtr plaintext, out IntPtr ciphertext, out uint lastError);
+  int DecryptData(IntPtr ciphertext, out IntPtr plaintext, out uint lastError);
+}
+public static class LangchiElevator {
+  [DllImport("ole32.dll")] static extern int CoSetProxyBlanket(IntPtr proxy,
+    uint authnSvc, uint authzSvc, IntPtr serverPrincName, uint authnLevel,
+    uint impLevel, IntPtr authInfo, uint capabilities);
+  [DllImport("oleaut32.dll")] static extern IntPtr SysAllocStringByteLen(byte[] src, uint len);
+  [DllImport("oleaut32.dll")] static extern uint SysStringByteLen(IntPtr bstr);
+  [DllImport("oleaut32.dll")] static extern void SysFreeString(IntPtr bstr);
+  static string TryOne(object obj, byte[] cipher, bool isNew) {
+    IntPtr unk = Marshal.GetIUnknownForObject(obj);
+    try {
+      // RPC_C_AUTHN_DEFAULT/AUTHZ_DEFAULT, PKT_PRIVACY, IMPERSONATE, DYNAMIC_CLOAKING
+      CoSetProxyBlanket(unk, 0xffffffff, 0xffffffff, new IntPtr(-1), 6, 3, IntPtr.Zero, 0x40);
+    } finally { Marshal.Release(unk); }
+    IntPtr inBstr = SysAllocStringByteLen(cipher, (uint)cipher.Length);
+    IntPtr outBstr = IntPtr.Zero; uint lastError = 0; int hr;
+    try {
+      hr = isNew
+        ? ((IElevatorNew)obj).DecryptData(inBstr, out outBstr, out lastError)
+        : ((IElevatorOld)obj).DecryptData(inBstr, out outBstr, out lastError);
+    } finally { SysFreeString(inBstr); }
+    if (hr != 0) throw new Exception("DecryptData HRESULT 0x" + hr.ToString("X8") +
+      " lastError=" + lastError);
+    uint len = SysStringByteLen(outBstr);
+    byte[] plain = new byte[len];
+    Marshal.Copy(outBstr, plain, 0, (int)len);
+    SysFreeString(outBstr);
+    return Convert.ToBase64String(plain);
+  }
+  public static string Decrypt(string clsid, byte[] cipher) {
+    Type t = Type.GetTypeFromCLSID(new Guid(clsid));
+    if (t == null) throw new Exception("Elevation Service COM 类未注册（浏览器没装或版本太旧）");
+    object obj = Activator.CreateInstance(t);
+    string errNew = null;
+    try { return TryOne(obj, cipher, true); }
+    catch (Exception e) { errNew = e.Message; }
+    try { return TryOne(obj, cipher, false); }
+    catch (Exception e) {
+      throw new Exception("新接口：" + errNew + "；旧接口：" + e.Message);
+    }
+  }
+}`;
+  const psCmd = '$cs=[Console]::In.ReadToEnd(); ' +
+    'Add-Type -TypeDefinition $cs -Language CSharp; ' +
+    '$cipher=[Convert]::FromBase64String($env:LANGCHI_CIPHER); ' +
+    '[Console]::Out.Write([LangchiElevator]::Decrypt($env:LANGCHI_CLSID, $cipher))';
+  return new Promise((resolve, reject) => {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
+      { windowsHide: true, env: { ...process.env, LANGCHI_CLSID: g.clsid,
+          LANGCHI_CIPHER: cipherBuf.toString('base64') } });
+    let out = ''; let err = '';
+    const timer = setTimeout(() => { ps.kill(); reject(new Error('Elevation Service 调用超时 30 秒')); }, 30000);
+    ps.stdout.on('data', (d) => { out += d; });
+    ps.stderr.on('data', (d) => { err += d; });
+    ps.on('error', (e) => { clearTimeout(timer); reject(e); });
+    ps.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0 && out.trim()) resolve(Buffer.from(out.trim(), 'base64'));
+      else reject(new Error((err.trim().split(/\r?\n/).filter(Boolean).pop() ||
+        `PowerShell 退出码 ${code}`).slice(0, 300)));
+    });
+    ps.stdin.end(cs);
+  });
 }
 function dpapiUnprotect(base64) {
   return new Promise((resolve, reject) => {
@@ -694,7 +811,8 @@ async function prepareBrowserCookies() {
   if (process.platform !== 'win32') return false;
   const browser = settings.cookiesBrowser;
   if (browser !== 'chrome' && browser !== 'edge') return false;
-  if (Date.now() - browserCookiesAt < 10 * 60 * 1000 &&
+  // 现读最新登录状态（YouTube 会轮换，旧快照很快过期）；60 秒内复用防批量下载反复读
+  if (Date.now() - browserCookiesAt < 60 * 1000 &&
       fs.existsSync(browserCookiesFile())) return true;
   let stage = '定位浏览器数据目录';
   try {
@@ -706,8 +824,25 @@ async function prepareBrowserCookies() {
     const localState = JSON.parse(
       fs.readFileSync(path.join(userDataDir, 'Local State'), 'utf8'));
     const encKey = Buffer.from(localState.os_crypt.encrypted_key, 'base64');
-    stage = 'DPAPI 解主密钥';
+    stage = 'DPAPI 解主密钥（v10）';
     const key = await dpapiUnprotect(encKey.slice(5).toString('base64')); // 去 DPAPI 前缀
+    // v20 app-bound 主密钥：经 Elevation Service 解；失败不中断，v10 的还能用
+    let appBoundKey = null; let appBoundErr = '';
+    const appBoundEnc = localState.os_crypt.app_bound_encrypted_key;
+    if (appBoundEnc) {
+      stage = 'Elevation Service 解 app-bound 主密钥（v20）';
+      try {
+        const blob = Buffer.from(appBoundEnc, 'base64');
+        const cipher = blob.slice(0, 4).toString('latin1') === 'APPB' ? blob.slice(4) : blob;
+        appBoundKey = await elevatorDecrypt(browser, cipher);
+        if (appBoundKey.length !== 32) {
+          appBoundErr = `解出的主密钥长度 ${appBoundKey.length} 不是 32 字节`;
+          appBoundKey = null;
+        }
+      } catch (e) { appBoundErr = e.message; }
+    } else {
+      appBoundErr = 'Local State 里没有 app_bound_encrypted_key（旧版浏览器）';
+    }
     // 找 Cookies 库：Default 和各 Profile 里取最新修改的
     stage = '找 Cookies 库文件';
     const candidates = [];
@@ -737,9 +872,20 @@ async function prepareBrowserCookies() {
     let failed = 0; let v20Failed = 0;
     for (const r of rows) {
       try {
-        const value = r.encrypted_value && r.encrypted_value.length
-          ? decryptCookieValue(Buffer.from(r.encrypted_value), key)
-          : (r.value || '');
+        let value = r.value || '';
+        if (r.encrypted_value && r.encrypted_value.length) {
+          const buf = Buffer.from(r.encrypted_value);
+          const pre = buf.slice(0, 3).toString('latin1');
+          // v20 用 app-bound 密钥、v10 用 DPAPI 密钥；主选失败再试另一把
+          const keys = pre === 'v20' ? [appBoundKey, key] : [key, appBoundKey];
+          let lastErr = null;
+          for (const k of keys) {
+            if (!k) continue;
+            try { value = decryptCookieValue(buf, k, r.host_key); lastErr = null; break; }
+            catch (e) { lastErr = e; }
+          }
+          if (lastErr) throw lastErr;
+        }
         if (!value) continue;
         cookies.push({
           domain: r.host_key, name: r.name, value, path: r.path || '/',
@@ -754,14 +900,17 @@ async function prepareBrowserCookies() {
     }
     if (!cookies.length) {
       log(`自行读取 ${browser} Cookies：库里 ${rows.length} 条相关 Cookies，` +
-        `${failed} 条解不开（其中 v20 app-bound 加密 ${v20Failed} 条，主密钥解不了这种），` +
-        '降级原有方式；关掉浏览器或 Cookies 改「文件」导入');
+        `${failed} 条解不开（其中 v20 app-bound 加密 ${v20Failed} 条）` +
+        (appBoundErr ? `；app-bound 主密钥没解出：${appBoundErr}` : '') +
+        '。降级原有方式；Cookies 改「文件」导入 cookies.txt，或换节点 IP');
       return false;
     }
     fs.writeFileSync(browserCookiesFile(), toNetscape(cookies), 'utf8');
     browserCookiesAt = Date.now();
-    log(`已自行读取 ${browser} 登录 Cookies ${cookies.length} 条` +
-      (failed ? `（${failed} 条解不开已跳过，其中 v20 加密 ${v20Failed} 条）` : ''));
+    log(`已现读 ${browser} 登录 Cookies ${cookies.length} 条` +
+      (appBoundKey ? '（含 v20 app-bound 解密）' : '') +
+      (failed ? `（${failed} 条解不开已跳过，其中 v20 加密 ${v20Failed} 条` +
+        (appBoundErr ? `；app-bound 主密钥没解出：${appBoundErr}` : '') + '）' : ''));
     return true;
   } catch (e) {
     log(`自行读取浏览器 Cookies 失败（卡在：${stage}）：${e.message}，降级原有方式`);
