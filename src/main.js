@@ -679,26 +679,51 @@ function cleanFastRows(rows) {
   return rows;
 }
 
-// 后台预取完整 info json（默认 client、全格式），下载时 --load-info-json 复用，
-// 省掉下载阶段重新解析。提取出结果后在后台跑，用户勾选的功夫就备好了。
+// 完整 info json 缓存（默认 client、全格式）：提取后后台预取、首次下载前备好，
+// 下载/暂停继续都 --load-info-json 复用直接断点续传，不重新解析（v5.0.28）。
+// 缓存按视频 ID 归一（watch/youtu.be 同一条）；24 小时内直接用，
+// 下载链接真失效报错时删缓存重新解析一次（见 download close 链）。
 const crypto = require('crypto');
+const INFO_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const infoCacheDir = () => path.join(userData(), 'info-cache');
 const infoFileFor = (url) => path.join(infoCacheDir(),
-  crypto.createHash('sha1').update(url).digest('hex') + '.json');
-async function prefetchInfo(url) {
+  crypto.createHash('sha1').update(urlKey(url)).digest('hex') + '.json');
+function freshInfoFile(url) {
   try {
     const f = infoFileFor(url);
-    if (fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs < 25 * 60 * 1000) return;
-    fs.mkdirSync(infoCacheDir(), { recursive: true });
-    const base = ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
-    // 不登记 extractJobs：预取是后台活，不能顶掉用户解析的进程句柄（取消会杀错）
-    let r = await extractOne(url, [...base, ...commonArgs(false), url], EXTRACT_TIMEOUT_MS, false);
-    if (!r.parsed && !r.timedOut && needsLoginError(r.err) && (hasCookies() || (opts.useSourceCookies && hasSourceCookies()))) {
-      r = await extractOne(url, [...base, ...commonArgs(true), url], EXTRACT_TIMEOUT_MS, false);
-      if (!r.parsed && isCookieDbError(r.err)) logCookieHint(); // 降级：预取放弃，下载时无 Cookies 正常解析
-    }
-    if (r.parsed) fs.writeFileSync(f, JSON.stringify(r.parsed), 'utf8');
-  } catch { /* 预取失败不影响下载，下载时正常解析 */ }
+    if (fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs < INFO_CACHE_TTL_MS) return f;
+  } catch { /* ignore */ }
+  return null;
+}
+const prefetchFlights = new Map(); // 同条目并发预取单飞，防互踩同一缓存文件
+async function prefetchInfo(url, opts = {}) {
+  const key = urlKey(url);
+  if (prefetchFlights.has(key)) return prefetchFlights.get(key);
+  const flight = (async () => {
+    try {
+      const f = infoFileFor(url);
+      if (freshInfoFile(url)) return true;
+      fs.mkdirSync(infoCacheDir(), { recursive: true });
+      const base = ['-J', '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
+      // 不登记 extractJobs：预取是后台活，不能顶掉用户解析的进程句柄（取消会杀错）
+      const withCk = !!(opts.withCookies || opts.useSourceCookies);
+      let r = await extractOne(url, [...base, ...commonArgs(withCk, opts), url], EXTRACT_TIMEOUT_MS, false);
+      if (!r.parsed && !r.timedOut && !withCk && needsLoginError(r.err) &&
+          (hasCookies() || (opts.useSourceCookies && hasSourceCookies()))) {
+        r = await extractOne(url, [...base, ...commonArgs(true, opts), url], EXTRACT_TIMEOUT_MS, false);
+        if (!r.parsed && isCookieDbError(r.err)) logCookieHint(); // 降级：预取放弃，下载时无 Cookies 正常解析
+      }
+      if (r.parsed) { fs.writeFileSync(f, JSON.stringify(r.parsed), 'utf8'); return true; }
+    } catch { /* 预取失败不影响下载，下载时正常解析 */ }
+    return false;
+  })();
+  prefetchFlights.set(key, flight);
+  try { return await flight; } finally { prefetchFlights.delete(key); }
+}
+// 缓存里的下载直链失效特征：403/格式没了/直链下不动，命中才删缓存重解析一次
+function isStaleInfoError(text) {
+  return /HTTP Error 4\d\d|403|Forbidden|Unable to download video data|requested format is not available|fragment.*not found|Remote end closed|Connection reset/i
+    .test(text || '');
 }
 
 // 重复链接判定（v5.0.7）：同视频不同链接形式算同一条（youtu.be/watch/shorts/si 参数等）。
@@ -1482,16 +1507,25 @@ function download(links, mode, limit, _opts = {}) {
       'links_' + require('crypto').createHash('sha1').update(jobKey).digest('hex').slice(0, 12) + '.txt');
     fs.writeFileSync(batchFile, links.join('\n'), 'utf8');
     const height = settings.maxHeight || '1080';
-    // 单条且有预取的完整 info json（25 分钟内）就复用，跳过重新解析
+    // 单条下载复用 info json 缓存直接断点续传，暂停继续不重新解析（v5.0.28）。
+    // 没缓存（直接下载/预取没跑完）先解析一次备好缓存再下，之后暂停继续都复用；
+    // 预取失败不挡路，退回 yt-dlp 自己解析下载。
     let infoFile = null;
     if (links.length === 1 && mode !== 'home') {
-      const f = infoFileFor(links[0]);
-      if (fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs < 25 * 60 * 1000) infoFile = f;
+      infoFile = freshInfoFile(links[0]);
+      if (!infoFile) {
+        send('download:stage', { url: jobKey, stage: '解析中' });
+        status('解析中...');
+        await prefetchInfo(links[0], _opts);
+        if (abortIfStopped()) return;
+        infoFile = freshInfoFile(links[0]);
+      }
+      if (infoFile) log('复用已解析缓存，断点续传，不重新解析：' + jobKey);
     }
     const useAria2 = !!(settings.aria2 && !_opts.noAria2 && fs.existsSync(p.aria2c));
     job.useAria2 = useAria2;
-    send('download:stage', { url: jobKey, stage: infoFile ? '连接中' : '解析中' });
-    status(infoFile ? '连接中...' : '解析中...');
+    send('download:stage', { url: jobKey, stage: infoFile ? '断点续传' : '解析中' });
+    status(infoFile ? '断点续传...' : '解析中...');
     const args = [
       '--ffmpeg-location', p.bin,
       '-f', `bv*[height<=${height}][ext=mp4]+ba[ext=m4a]/b[height<=${height}][ext=mp4]/bv*[height<=${height}]+ba/b`,
@@ -1590,13 +1624,13 @@ function download(links, mode, limit, _opts = {}) {
           return resolve(r);
         }
       }
-      if (!stopped && !dlStalled && code !== 0 && infoFile && !download._retried) {
-        // info json 过期/失效：删缓存，正常解析重试一次
-        download._retried = true;
+      if (!stopped && !dlStalled && !dlCompleted && infoFile && !_opts.infoRetried &&
+          !needsLoginError(job.errorText || dlLastError) &&
+          isStaleInfoError(job.errorText || dlLastError)) {
+        // 缓存里的下载直链失效（403 等）：删缓存重新解析一次再下（每条任务只重解析一次）
         try { fs.rmSync(infoFile, { force: true }); } catch { /* ignore */ }
-        log('缓存解析失效，重新解析下载...');
-        const r = await download(links, mode, limit, _opts);
-        download._retried = false;
+        log('缓存下载链接已失效，重新解析一次再继续下载...');
+        const r = await download(links, mode, limit, { ..._opts, infoRetried: true });
         return resolve(r);
       }
       let fileInfo = null;
@@ -1685,6 +1719,7 @@ function handleDlLine(line, job) {
   }
   if (/ERROR/.test(line)) {
     job.sawError = true; job.lastError = line; job.skipped = false; // 跳过后又报错不算跳过
+    job.errorText = ((job.errorText || '') + '\n' + line).slice(-4000); // 攒错误全文判直链失效
     send('download:error-line', { url: job.url, line }); log(line); return;
   }
   log(line);

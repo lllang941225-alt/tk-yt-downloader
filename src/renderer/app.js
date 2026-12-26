@@ -603,7 +603,10 @@ async function downloadOne(next) {
   hadDownloadSession = true;
   next.state = 'downloading';
   next.pauseRequested = false; next.deleteRequested = false;
-  next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
+  // 暂停继续保留已下进度，复用缓存断点续传不重新解析（v5.0.28）；新任务才从解析中起
+  next.stage = next.pct > 0 ? '断点续传' : '解析中';
+  if (!next.pct) next.pct = 0;
+  next.speed = ''; next.eta = '';
   renderTasks();
   const r = await window.api.startDownload([next.url], 'link', // 一条一 job，进度按 url 绑回本条目
     Number($('cmbLimit').value) || 0,
