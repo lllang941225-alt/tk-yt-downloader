@@ -46,7 +46,8 @@ function defaultSettings() {
     retryMax: 3, // 最多重试次数，0=不限（慎用）
     theme: 'macos',
     mode: 'link',
-    limit: 50,
+    limit: 0, // 0=全部
+    limitSet: false,
     links: '',
   };
 }
@@ -380,7 +381,7 @@ function killTree(proc) {
   } else { try { proc.kill('SIGKILL'); } catch { /* ignore */ } }
 }
 // 硬超时：到点杀进程树并按失败返回，绝不无限等（v5.0.5 修解析卡死 664 秒）。
-function runYtDlp(args, jobKey, timeoutMs) {
+function runYtDlp(args, jobKey, timeoutMs, streamOpts = {}) {
   return new Promise((resolve) => {
     const p = enginePaths();
     const proc = spawn(p.ytDlp, args, { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
@@ -391,12 +392,18 @@ function runYtDlp(args, jobKey, timeoutMs) {
       if (job.cancelled) killTree(proc);
     }
     let out = ''; let err = ''; let settled = false; let timedOut = false;
-    const timer = timeoutMs ? setTimeout(() => {
-      timedOut = true;
-      killTree(proc);
-      // taskkill 后 close 应触发；兜底再等 3 秒直接结算，防进程杀不掉又卡住
-      setTimeout(() => finish(-2), 3000);
-    }, timeoutMs) : null;
+    let timer = null;
+    const armTimer = (ms) => {
+      if (!ms) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        killTree(proc);
+        // taskkill 后 close 应触发；兜底再等 3 秒直接结算，防进程杀不掉又卡住
+        setTimeout(() => finish(-2), 3000);
+      }, ms);
+    };
+    armTimer(streamOpts.idleMs || timeoutMs);
     function finish(code) {
       if (settled) return;
       settled = true;
@@ -404,7 +411,19 @@ function runYtDlp(args, jobKey, timeoutMs) {
       resolve({ code, out, err: timedOut ? `LANGCHI_TIMEOUT ${err}` : err, timedOut });
     }
     proc.stdout.setEncoding('utf8'); proc.stderr.setEncoding('utf8');
-    proc.stdout.on('data', (d) => { out += d; });
+    let lineBuf = '';
+    proc.stdout.on('data', (d) => {
+      out += d;
+      if (streamOpts.idleMs) armTimer(streamOpts.idleMs); // 流式提取：有输出就不算卡死
+      if (streamOpts.onLine) {
+        lineBuf += d;
+        let i;
+        while ((i = lineBuf.indexOf('\n')) >= 0) {
+          const line = lineBuf.slice(0, i).trim(); lineBuf = lineBuf.slice(i + 1);
+          if (line) { try { streamOpts.onLine(line); } catch { /* ignore */ } }
+        }
+      }
+    });
     proc.stderr.on('data', (d) => { err += d; });
     proc.on('error', (e) => { err += String(e.message); finish(-1); });
     proc.on('close', (code) => finish(code));
@@ -429,8 +448,17 @@ const FIELD_PRINTS = ['id', 'title', 'uploader', 'channel', 'duration', 'view_co
   'upload_date', 'timestamp', 'thumbnail', 'webpage_url', 'extractor_key',
   'width', 'height', 'filesize_approx'];
 const fieldPrintArgs = () => FIELD_PRINTS.flatMap((f) => ['-O', `%(${f})j`]);
-async function extractOne(url, args, timeoutMs, registerJob = true) {
-  const { out, err, timedOut } = await runYtDlp(args, registerJob ? url : null, timeoutMs);
+async function extractOne(url, args, timeoutMs, registerJob = true, streamOpts = {}) {
+  const { out, err, timedOut } = await runYtDlp(args, registerJob ? url : null, timeoutMs, streamOpts);
+  if (streamOpts.onLine) {
+    // 流式主页提取：-j 每条一行 JSON，边出边显示；这里汇总成 entries 供收尾
+    const entries = [];
+    for (const line of out.split(/\r?\n/)) {
+      const t = line.trim(); if (!t) continue;
+      try { entries.push(JSON.parse(t)); } catch { /* ignore */ }
+    }
+    return { parsed: entries.length ? { entries } : null, err, timedOut };
+  }
   const text = out.trim();
   try { return { parsed: JSON.parse(text), err, timedOut }; } catch { /* 字段模式 */ }
   try {
@@ -461,9 +489,11 @@ async function extractWithFallback(url, baseArgs, fast, opts = {}) {
     tried.add(key);
     if (isCancelled(url)) return { parsed: null, err: '', cancelled: true };
     const remain = deadline - Date.now();
-    if (remain < 5000) return null;
+    if (!opts.onLine && remain < 5000) return null;
     const args = [...baseArgs, ...(useFast ? FAST_ARGS : []), ...commonArgs(withCookies, opts), url];
-    return extractOne(url, args, remain);
+    // 流式（主页全部）：总时长放宽到 30 分钟，60 秒无输出才判卡死
+    return extractOne(url, args, opts.onLine ? 30 * 60 * 1000 : remain, true,
+      opts.onLine ? { onLine: opts.onLine, idleMs: EXTRACT_TIMEOUT_MS } : {});
   }
   const done = (x) => x && (x.parsed || x.timedOut || x.cancelled);
   // 0) 源网页重试：先带刚抓的访客 cookies
@@ -980,33 +1010,55 @@ async function extract(urls, limit, mode, force, opts = {}) {
           continue;
         }
       }
+      // 主页流式提取（v5.0.16）：-j 每条一行 JSON，边提取边逐条发给界面，
+      // 不等全部提完；limit=0 是全部，不加 --playlist-end。
+      const streamed = []; const seenStream = new Set(); const tabEntries = [];
+      const onLine = mode === 'home' ? (line) => {
+        let entry; try { entry = JSON.parse(line); } catch { return; }
+        if (isTabEntry(entry)) { tabEntries.push(entry); return; }
+        const row = toRows(entry, url)[0];
+        if (!row || seenStream.has(row.url)) return;
+        if (limit > 0 && streamed.length >= limit) return;
+        seenStream.add(row.url);
+        const marked = markAlreadyDownloaded([row])[0];
+        streamed.push(marked);
+        send('extract:row', { sourceUrl: url, rows: [marked] });
+        if (streamed.length % 10 === 0) {
+          send('extract:progress', { done, total: urls.length, rows: streamed.length,
+            elapsed: Math.round((Date.now() - t0) / 1000) });
+        }
+      } : null;
       const base = mode === 'home'
-        ? ['-J', '--flat-playlist', '--no-warnings', '--ignore-errors', '--playlist-end', String(limit), ...NET_ARGS]
+        ? ['-j', '--flat-playlist', '--no-warnings', '--ignore-errors',
+           ...(limit > 0 ? ['--playlist-end', String(limit)] : []), ...NET_ARGS]
         : [...fieldPrintArgs(), '--no-playlist', '--no-warnings', '--ignore-errors', ...NET_ARGS];
       const fetchUrl = mode === 'home' ? normalizeHomeUrl(url) : url;
       if (fetchUrl !== url) extractJobs.set(fetchUrl, extractJobs.get(url) || { cancelled: false });
-      let { parsed, err, cancelled, cookieBlocked } = await extractWithFallback(fetchUrl, base, mode !== 'home', opts);
-      // 频道根链接返回的是标签页条目时，进 Videos 标签再展开一次
-      if (mode === 'home' && parsed && Array.isArray(parsed.entries) && parsed.entries.length
-        && parsed.entries.filter(Boolean).every(isTabEntry)) {
-        const tabs = parsed.entries.filter(Boolean);
-        const tab = tabs.find((t) => /\/videos\/?$/.test(String(t.webpage_url || t.url || '').split('?')[0])) || tabs[0];
+      let { parsed, err, cancelled, cookieBlocked } = await extractWithFallback(fetchUrl, base, mode !== 'home',
+        onLine ? { ...opts, onLine } : opts);
+      // 频道根链接只返回标签页条目时，进 Videos 标签再流式展开一次
+      if (mode === 'home' && !streamed.length && tabEntries.length) {
+        const tab = tabEntries.find((t) => /\/videos\/?$/.test(String(t.webpage_url || t.url || '').split('?')[0])) || tabEntries[0];
         const tabUrl = tab.webpage_url || tab.url;
         if (tabUrl) {
           extractJobs.set(tabUrl, extractJobs.get(url) || { cancelled: false });
-          const r2 = await extractWithFallback(tabUrl, base, false, opts);
+          const r2 = await extractWithFallback(tabUrl, base, false, { ...opts, onLine });
           if (r2.parsed) { parsed = r2.parsed; err = r2.err; }
         }
       }
       done++;
       send('extract:progress', { done, total: urls.length, elapsed: Math.round((Date.now() - t0) / 1000) });
       if (cancelled || isCancelled(url)) continue;
-      if (parsed) {
-        let r = markAlreadyDownloaded(dedupeRows(cleanFastRows(toRows(parsed, url))));
-        if (mode === 'home') r = r.filter((row) => !isTabEntry(row)).slice(0, limit);
+      if (parsed || streamed.length) {
+        let r = streamed.length ? streamed
+          : markAlreadyDownloaded(dedupeRows(cleanFastRows(toRows(parsed, url))));
+        if (mode === 'home' && !streamed.length) {
+          r = r.filter((row) => !isTabEntry(row));
+          if (limit > 0) r = r.slice(0, limit);
+        }
         rows.push(...r);
         urlCache.set(ukey, { rows: r, at: Date.now() });
-        send('extract:row', { sourceUrl: url, rows: r }); // 先出一条显示一条
+        if (!streamed.length) send('extract:row', { sourceUrl: url, rows: r });
         if (mode !== 'home') r.forEach((row) => prefetchInfo(row.url));
       } else {
         const fe = friendlyError(err);
@@ -1025,7 +1077,7 @@ async function extract(urls, limit, mode, force, opts = {}) {
 
 async function enrichRows(rows) {
   const seq = ++enrichSeq;
-  const missing = rows.filter((r) => r.views == null || !r.uploadDate);
+  const missing = rows.filter((r) => r.views == null || !r.uploadDate).slice(0, 500); // 全部提取时只补前500条，防后台解析风暴
   const queue = [...missing];
   async function worker() {
     while (queue.length) {
@@ -1091,7 +1143,7 @@ function download(links, mode, limit, _opts = {}) {
       // 先无 Cookies 下载；错误像需要登录才带 Cookies（见 close 里的降级/升级链）
       ...commonArgs(_opts.withCookies === true || !!_opts.useSourceCookies, _opts),
     ];
-    if (mode === 'home') args.push('--playlist-end', String(limit || 50));
+    if (mode === 'home' && limit > 0) args.push('--playlist-end', String(limit)); // 0=全部
     if (infoFile) args.push('--load-info-json', infoFile);
     else args.push('-a', batchFile);
     log(`==== 开始下载 ${links.length} 条 ====`);
@@ -1456,7 +1508,7 @@ ipcMain.handle('folder:open', () => {
   shell.openPath(settings.outputDir);
 });
 ipcMain.handle('extract', async (_e, { urls, limit, mode, force, opts }) => {
-  try { return { ok: true, ...(await extract(urls, limit || 50, mode || 'link', !!force, opts || {})) }; }
+  try { return { ok: true, ...(await extract(urls, limit ?? 0, mode || 'link', !!force, opts || {})) }; }
   catch (e) { return { ok: false, error: `引擎下载失败：${e.message}。请确认 v2rayN 开着（TUN 模式）能连 GitHub。` }; }
 });
 ipcMain.handle('download:start', (_e, { links, mode, limit, opts }) => download(links, mode, limit, opts || {}));

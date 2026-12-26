@@ -30,7 +30,11 @@
       </div>
       <div class="row" id="limitRow" style="display:none">
         <label class="f">提取条数</label>
-        <input type="number" id="numLimit" min="1" max="200" value="50" style="width:76px">
+        <select id="cmbLimit">
+          <option value="50">50</option><option value="100">100</option>
+          <option value="200">200</option><option value="500">500</option>
+          <option value="0" selected>全部</option>
+        </select>
       </div>
     </div>
     <div style="height:12px"></div>
@@ -43,9 +47,6 @@
       <button class="btn" id="btnDirect">直接下载</button>
       <button class="btn primary" id="btnDownloadSel" disabled>下载选中</button>
       <button class="btn danger" id="btnStop" disabled>停 止</button>
-      <div style="flex:1"></div>
-      <button class="btn small" id="btnSelAll">全选</button>
-      <button class="btn small" id="btnSelNone">反选</button>
     </div>
     <div class="row" id="filterRow" style="display:none;margin-top:12px">
       <label class="f">排序</label>
@@ -69,6 +70,8 @@
     <div class="toolbar">
       <button class="btn" id="btnAllStart" title="全部开始">▶ 全部开始</button>
       <button class="btn" id="btnAllPause" title="全部暂停">⏸ 全部暂停</button>
+      <button class="btn small" id="btnSelAll">全选</button>
+      <button class="btn small" id="btnSelNone">反选</button>
       <div class="tabs">
         <button id="tabActive" class="on">下载中</button>
         <button id="tabDone">已完成</button>

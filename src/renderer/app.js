@@ -163,7 +163,7 @@ function collectSettings() {
     retryMax: Math.max(0, Math.min(99,
       $('numRetryMax').value === '' ? 3 : Math.floor(Number($('numRetryMax').value) || 0))),
     watchClipboard: $('chkClipboard').checked,
-    mode, limit: Math.max(1, Math.min(200, Number($('numLimit').value) || 50)),
+    mode, limit: Number($('cmbLimit').value) || 0, limitSet: true, // 0=全部
     links: $('txtLinks').value,
   };
 }
@@ -469,7 +469,7 @@ async function downloadOne(next) {
   next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
   renderTasks();
   const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link',
-    Number($('numLimit').value) || 50,
+    Number($('cmbLimit').value) || 0,
     { useSourceCookies: !!next.useSourceCookies, forceRedownload: !!next.forceRedownload });
   next.forceRedownload = false;
   activeDownloads.delete(next);
@@ -537,7 +537,7 @@ async function doExtract(urlsArg, opts) {
   $('btnExtract').textContent = '提取中...';
   setStatus(`正在解析 ${urls.length} 条链接...`);
   writeLog(`==== 开始提取 ${urls.length} 条 ====`);
-  const limit = mode === 'home' ? (Number($('numLimit').value) || 50) : 50;
+  const limit = mode === 'home' ? (Number($('cmbLimit').value) || 0) : 0; // 0=全部
   const t0 = Date.now();
   const tick = setInterval(() => {
     const left = tasks.filter((x) => x.state === 'parsing').length;
@@ -642,7 +642,7 @@ async function init() {
   $('numRetryInterval').value = settings.retryIntervalSec || 60;
   $('numRetryMax').value = settings.retryMax ?? 3;
   $('chkClipboard').checked = !!settings.watchClipboard;
-  $('numLimit').value = settings.limit || 50;
+  $('cmbLimit').value = String(settings.limitSet ? (settings.limit ?? 0) : 0); // 老默认50迁移成全部
   if (settings.links) $('txtLinks').value = settings.links;
   restoreDone();
   setMode(settings.mode === 'home' ? 'home' : 'link');
@@ -774,7 +774,7 @@ async function init() {
     $('updateBanner').classList.remove('show'));
   for (const id of ['txtOut', 'cmbQuality', 'cmbFormat', 'numFrag', 'cmbCookies',
                     'txtProxy', 'chkAutoUpdate', 'chkRetry', 'numRetryInterval',
-                    'numRetryMax', 'numLimit', 'txtLinks']) {
+                    'numRetryMax', 'cmbLimit', 'txtLinks']) {
     $(id).addEventListener('change', queueSave);
     $(id).addEventListener('input', queueSave);
   }
@@ -875,8 +875,9 @@ async function init() {
     }
   });
   window.api.on('update:progress', ({ phase }) => setStatus(phase));
-  window.api.on('extract:progress', ({ done, total, elapsed }) => {
-    if (done < total) setStatus(`正在解析：还剩 ${total - done}/${total} 条 · 已用 ${elapsed} 秒（单条 60 秒超时自动重试）`);
+  window.api.on('extract:progress', ({ done, total, elapsed, rows }) => {
+    if (rows != null) setStatus(`正在提取：已出 ${rows} 条，继续提取中... · 已用 ${elapsed} 秒`);
+    else if (done < total) setStatus(`正在解析：还剩 ${total - done}/${total} 条 · 已用 ${elapsed} 秒（单条 60 秒超时自动重试）`);
   });
   window.api.on('extract:enrich', (row) => {
     const t = tasks.find((x) => x.url === row.url);
