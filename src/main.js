@@ -836,14 +836,101 @@ const ELEVATOR_GUIDS = {
     edgeLayout: true,
   },
 };
-function elevatorDecrypt(browser, cipherBuf) {
-  // 首选预编译小 exe（assets/langchi-elevator.exe）：PowerShell Add-Type 编译
-  // 这段 COM 代码在部分电脑被 AMSI/受限语言模式拦下，报 TypeNotFound
-  // （类型根本没编译出来），预编译 exe 没这个问题。exe 失败再走 PowerShell 兜底，
-  // 两条路的完整错误都写进日志。
-  const exePath = path.join(__dirname, 'assets', 'langchi-elevator.exe');
-  const tryExe = () => new Promise((resolve, reject) => {
-    if (!fs.existsSync(exePath)) return reject(new Error('langchi-elevator.exe 不存在'));
+// Elevation Service 校验调用方路径：不在浏览器安装目录的进程会被拒
+// （路径校验不过返回 0x8004A007；0x8004A003 是用户上下文 DPAPI 解密失败，
+// Chromium elevation_service/elevator.h 定义）。公开通行做法是把调用程序
+// 放进浏览器安装目录再调用。首次复制进 Program Files 需管理员授权
+// （UAC 弹窗点「是」），复制成功后以后直接用那份，不再弹窗；
+// 复制被拒/失败就日志说明并降级 cookies.txt 导入提示。
+const elevatorCopyDeclined = new Set(); // 本次运行内 UAC 被拒就不再反复弹
+function browserInstallDir(browser) {
+  const exeName = browser === 'edge' ? 'msedge.exe' : 'chrome.exe';
+  const candidates = [];
+  // 注册表 App Paths 最准（HKLM 系统装 / HKCU 用户装）
+  for (const hive of ['HKLM', 'HKCU']) {
+    try {
+      const out = require('child_process').execFileSync('reg.exe',
+        ['query', `${hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exeName}`, '/ve'],
+        { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+      const m = out.match(/REG_SZ\s+(.+\.exe)\s*$/mi);
+      if (m) candidates.push(path.dirname(m[1].trim().replace(/^"|"$/g, '')));
+    } catch { /* 该 hive 没注册 */ }
+  }
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const lad = process.env.LOCALAPPDATA || '';
+  if (browser === 'edge') {
+    candidates.push(path.join(pf86, 'Microsoft', 'Edge', 'Application'),
+      path.join(pf, 'Microsoft', 'Edge', 'Application'));
+  } else {
+    candidates.push(path.join(pf, 'Google', 'Chrome', 'Application'),
+      path.join(pf86, 'Google', 'Chrome', 'Application'),
+      path.join(lad, 'Google', 'Chrome', 'Application'));
+  }
+  for (const dir of candidates) {
+    try { if (dir && fs.existsSync(path.join(dir, exeName))) return dir; } catch { /* 跳过 */ }
+  }
+  return '';
+}
+function sameFile(a, b) {
+  try {
+    const crypto = require('crypto');
+    const hash = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+    return fs.statSync(a).size === fs.statSync(b).size && hash(a) === hash(b);
+  } catch { return false; }
+}
+function elevatedCopy(src, dst) {
+  // UAC 提权复制：Start-Process -Verb RunAs 拉起管理员 PowerShell 执行 Copy-Item，
+  // 命令用 Base64(UTF-16LE) 传，避免路径引号问题。用户点「否」会抛错。
+  const inner = `Copy-Item -LiteralPath '${src.replace(/'/g, "''")}' ` +
+    `-Destination '${dst.replace(/'/g, "''")}' -Force`;
+  const encoded = Buffer.from(inner, 'utf16le').toString('base64');
+  const psCmd = "$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru " +
+    `-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${encoded}'); ` +
+    'exit $p.ExitCode';
+  return new Promise((resolve, reject) => {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
+      { windowsHide: true });
+    let err = '';
+    const timer = setTimeout(() => { ps.kill(); reject(new Error('管理员授权等待超时')); }, 120000);
+    ps.stderr.on('data', (d) => { err += d; });
+    ps.on('error', (e) => { clearTimeout(timer); reject(e); });
+    ps.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0 && fs.existsSync(dst)) resolve();
+      else reject(new Error(err.trim().split(/\r?\n/)[0] ||
+        `提权复制退出码 ${code}（可能在 UAC 弹窗点了「否」）`));
+    });
+  });
+}
+async function ensureElevatorInBrowserDir(browser, srcExe) {
+  const dir = browserInstallDir(browser);
+  if (!dir) throw new Error(`没找到 ${browser} 安装目录`);
+  const dst = path.join(dir, 'langchi-elevator.exe');
+  if (fs.existsSync(dst) && sameFile(srcExe, dst)) return dst;
+  try {
+    fs.copyFileSync(srcExe, dst); // 用户目录安装（LOCALAPPDATA）不用提权
+    log(`已把解密小工具复制到 ${browser} 安装目录：${dst}`);
+    return dst;
+  } catch { /* Program Files 需管理员，走 UAC */ }
+  if (elevatorCopyDeclined.has(browser)) {
+    throw new Error('本次运行内管理员授权已被拒绝，不再弹窗');
+  }
+  log(`首次现读 ${browser} 登录状态需要把解密小工具复制到浏览器安装目录，` +
+    '马上会弹管理员授权窗口，请点「是」（只弹这一次，以后不用）');
+  try {
+    await elevatedCopy(srcExe, dst);
+  } catch (e) {
+    elevatorCopyDeclined.add(browser);
+    throw new Error(`复制到 ${browser} 安装目录失败：${e.message}。` +
+      'Cookies 改「文件」导入 cookies.txt 可绕过');
+  }
+  log(`已复制到 ${browser} 安装目录：${dst}，以后现读不再弹窗`);
+  return dst;
+}
+function runElevatorExe(exePath, browser, cipherBuf) {
+  return new Promise((resolve, reject) => {
+    if (!fs.existsSync(exePath)) return reject(new Error(`${exePath} 不存在`));
     const p = spawn(exePath, [browser, cipherBuf.toString('base64')], { windowsHide: true });
     let out = ''; let err = '';
     const timer = setTimeout(() => { p.kill(); reject(new Error('langchi-elevator 超时 30 秒')); }, 30000);
@@ -856,10 +943,31 @@ function elevatorDecrypt(browser, cipherBuf) {
       else reject(new Error(`langchi-elevator 退出码 ${code}：${err.trim().slice(0, 500) || '无输出'}`));
     });
   });
-  return tryExe().catch((exeErr) =>
-    elevatorDecryptPs(browser, cipherBuf).catch((psErr) => {
-      throw new Error(`exe：${exeErr.message}；PowerShell：${psErr.message}`);
-    }));
+}
+async function elevatorDecrypt(browser, cipherBuf) {
+  // 首选预编译小 exe（assets/langchi-elevator.exe）：PowerShell Add-Type 编译
+  // 这段 COM 代码在部分电脑被 AMSI/受限语言模式拦下，报 TypeNotFound。
+  // 顺序：浏览器安装目录里已有的副本 → 软件自带 exe → 复制进安装目录
+  // （首次 UAC）再调用 → PowerShell 兜底。完整错误都写进日志。
+  const exePath = path.join(__dirname, 'assets', 'langchi-elevator.exe');
+  const errors = [];
+  const dir = browserInstallDir(browser);
+  const inDirExe = dir ? path.join(dir, 'langchi-elevator.exe') : '';
+  if (inDirExe && fs.existsSync(inDirExe) && sameFile(exePath, inDirExe)) {
+    try { return await runElevatorExe(inDirExe, browser, cipherBuf); }
+    catch (e) { errors.push(`安装目录副本：${e.message}`); }
+  } else {
+    try { return await runElevatorExe(exePath, browser, cipherBuf); }
+    catch (e) { errors.push(`自带 exe：${e.message}`); }
+    // 自带位置被路径校验拒（或用户 DPAPI 解不开）时，复制进安装目录再试
+    try {
+      const dst = await ensureElevatorInBrowserDir(browser, exePath);
+      return await runElevatorExe(dst, browser, cipherBuf);
+    } catch (e) { errors.push(`安装目录调用：${e.message}`); }
+  }
+  try { return await elevatorDecryptPs(browser, cipherBuf); }
+  catch (e) { errors.push(`PowerShell：${e.message}`); }
+  throw new Error(errors.join('；'));
 }
 function elevatorDecryptPs(browser, cipherBuf) {
   const g = ELEVATOR_GUIDS[browser];

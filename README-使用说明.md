@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.23（Electron 版）
+# 浪驰下载器 v5.0.24（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.23.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.24.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + QuickJS，约 110MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -31,6 +31,10 @@ v5 之后的新版本在软件内在线更新。
 
 - 无代码签名，首次打开 Windows SmartScreen 可能拦截，点「更多信息 → 仍要运行」。
 - 批量扒主页别太猛，防平台限流。
+
+## v5.0.24 Cookies 解密路径校验修复
+
+- Elevation Service 校验调用方路径，不在浏览器安装目录的进程会被拒（0x8004A007 路径校验不过；0x8004A003 是用户上下文 DPAPI 解密失败）。现读失败时自动把解密小工具 langchi-elevator.exe 复制到 Chrome/Edge 安装目录再调用：首次复制进 Program Files 会弹管理员授权（UAC）窗口，点「是」即可，只弹一次，之后直接用安装目录里的副本；点了「否」或复制失败会在日志说明，本次运行不再反复弹窗，可改 Cookies「文件」导入 cookies.txt 绕过。
 
 ## v5.0.23 Cookies 解密接口回退修复
 
