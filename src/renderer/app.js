@@ -422,6 +422,34 @@ function deleteTask(t) {
   persistDone();
   renderTasks();
 }
+// 清空列表（v5.0.19）：下载中/已完成/全部可选。清下载中先停后台进程，
+ // 防孤儿下载；确认弹窗防误点。已下载的文件不删，只清列表记录。
+function clearTasks(scope) {
+  const isDone = (t) => t.state === 'done' || t.state === 'skipped';
+  const targets = tasks.filter((t) =>
+    scope === 'all' ? true : scope === 'done' ? isDone(t) : !isDone(t));
+  if (!targets.length) { setStatus('列表已经是空的'); return; }
+  const label = scope === 'all' ? '全部' : scope === 'done' ? '已完成' : '下载中';
+  const running = targets.filter((t) => activeDownloads.has(t) || t.state === 'downloading' || t.state === 'parsing').length;
+  const msg = `确定清空「${label}」列表共 ${targets.length} 条吗？` +
+    (running ? `\n其中 ${running} 条正在下载/解析，会先停止。` : '') +
+    '\n只清列表记录，已下载的文件不删。';
+  if (!confirm(msg)) return;
+  for (const t of targets) {
+    clearRetryTimer(t);
+    t.deleteRequested = true;
+    activeDownloads.delete(t);
+    window.api.stopDownload(t.url);
+    window.api.cancelExtract(t.url);
+  }
+  const gone = new Set(targets);
+  tasks = tasks.filter((t) => !gone.has(t));
+  queueRunning = activeDownloads.size > 0;
+  persistDone();
+  writeLog(`已清空「${label}」列表 ${targets.length} 条`);
+  setStatus(`已清空「${label}」列表 ${targets.length} 条`);
+  renderTasks();
+}
 function updateSelBtn() {
   persistActive();
   const n = tasks.filter((t) => t.checked !== false &&
@@ -792,6 +820,7 @@ async function init() {
   $('btnSelNone').addEventListener('click', () => {
     visibleTasks().forEach((t) => { t.checked = t.checked === false; }); renderTasks();
   });
+  $('btnClear').addEventListener('click', () => clearTasks($('cmbClear').value));
   $('cmbSort').addEventListener('change', renderTasks);
   $('cmbTimeRange').addEventListener('change', renderTasks);
   $('cmbCookies').addEventListener('change', () => {
