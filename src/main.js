@@ -1109,11 +1109,27 @@ function download(links, mode, limit, _opts = {}) {
     const jobKey = links[0] || '';
     if (downloadJobs.has(jobKey)) return resolve({ ok: false, error: '这条正在下载中' });
     if (!links.length) return resolve({ ok: false, error: '没有要下载的链接' });
+    // 先登记 job 再做准备（引擎/Cookies 要等几秒）：这期间用户删条目/暂停，
+    // stopDownload 能找到 job 标 stopped，准备完检查到就不再 spawn，防孤儿下载。
+    const job = { url: jobKey, proc: null, stopped: false, sawError: false, skipped: false,
+      lastError: '', startedAt: Date.now(), completed: false, stalled: false, merging: false,
+      lastActivity: Date.now(), lastDestination: null, watchdog: null };
+    downloadJobs.set(jobKey, job);
+    const abortIfStopped = () => {
+      if (!job.stopped) return false;
+      downloadJobs.delete(jobKey);
+      status('已停止'); log('==== 已停止（条目已删除/暂停，未启动下载）====');
+      resolve({ ok: false, stopped: true, error: '已停止' });
+      return true;
+    };
     let p;
     try { p = await ensureEngine(); } catch (e) {
+      downloadJobs.delete(jobKey);
       return resolve({ ok: false, error: `引擎下载失败：${e.message}。请确认 v2rayN 开着（TUN 模式）能连 GitHub。` });
     }
+    if (abortIfStopped()) return;
       await prepareBrowserCookies();
+    if (abortIfStopped()) return;
     fs.mkdirSync(settings.outputDir, { recursive: true });
     const batchFile = path.join(userData(),
       'links_' + require('crypto').createHash('sha1').update(jobKey).digest('hex').slice(0, 12) + '.txt');
@@ -1148,10 +1164,6 @@ function download(links, mode, limit, _opts = {}) {
     else args.push('-a', batchFile);
     log(`==== 开始下载 ${links.length} 条 ====`);
     status('下载中...');
-    const job = { url: jobKey, proc: null, stopped: false, sawError: false, skipped: false,
-      lastError: '', startedAt: Date.now(), completed: false, stalled: false, merging: false,
-      lastActivity: Date.now(), lastDestination: null, watchdog: null };
-    downloadJobs.set(jobKey, job);
     const proc = spawn(p.ytDlp, args, { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
     job.proc = proc;
     // 卡死看门狗：90 秒没有任何输出（速度为 0/连接挂住）判定卡死，杀掉走自动重试；
@@ -1345,7 +1357,7 @@ async function applyPendingUpdate() {
     const applied = updateLib.applyUpdate(entries, appDir, appDir + '-backup');
     if (!applied.ok) return applied;
     send('update:progress', { phase: '更新完成，正在重启…', percent: 100 });
-    setTimeout(() => { app.relaunch(); app.exit(0); }, 600);
+    stopAllJobs(); setTimeout(() => { app.relaunch(); app.exit(0); }, 600);
     return { ok: true, version: pendingUpdate.version };
   } catch (err) {
     return { ok: false, error: `下载更新失败（${err.message}）` };
@@ -1395,6 +1407,12 @@ app.whenReady().then(() => {
   } catch { /* tray optional */ }
 });
 app.on('window-all-closed', () => app.quit());
+// 退出/更新重启前杀掉所有下载/解析子进程，防 yt-dlp 成孤儿在后台继续下（列表已没了还在下）
+function stopAllJobs() {
+  for (const job of downloadJobs.values()) { job.stopped = true; if (job.proc) killTree(job.proc); }
+  for (const job of extractJobs.values()) { job.cancelled = true; if (job.proc) killTree(job.proc); }
+}
+app.on('before-quit', stopAllJobs);
 
 ipcMain.handle('state:get', () => ({ settings, version: app.getVersion() }));
 ipcMain.handle('settings:save', (_e, patch) => {
@@ -1513,6 +1531,7 @@ ipcMain.handle('extract', async (_e, { urls, limit, mode, force, opts }) => {
 });
 ipcMain.handle('download:start', (_e, { links, mode, limit, opts }) => download(links, mode, limit, opts || {}));
 ipcMain.handle('download:stop', (_e, url) => stopDownload(url));
+ipcMain.handle('download:list', () => [...downloadJobs.keys()]);
 ipcMain.handle('extract:cancel', (_e, url) => {
   const job = extractJobs.get(url) || { cancelled: false };
   job.cancelled = true;

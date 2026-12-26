@@ -15,6 +15,17 @@ let tab = 'active';
 let queueRunning = false;
 const activeDownloads = new Set(); // 并发下载中的任务（v5.0.14）
 let lastClipboard = '';
+let extractAutoDownload = false; // 主页直接下载：提取出条目就逐条进队列
+function isHomeUrl(u) {
+  try {
+    const x = new URL(u);
+    if (x.hostname.endsWith('youtube.com'))
+      return /^\/@[^/]+(\/(videos|shorts|streams|playlists))?\/?$/.test(x.pathname) ||
+        /^\/(channel|c|user)\/[^/]+/.test(x.pathname);
+    if (x.hostname.endsWith('tiktok.com')) return /^\/@[^/]+\/?$/.test(x.pathname);
+  } catch { /* ignore */ }
+  return false;
+}
 
 // 重复链接判定（v5.0.7）：同视频不同链接形式算同一条——
 // youtu.be / youtube.com/watch / shorts / live、带 si 等跟踪参数、TikTok /video/<id>。
@@ -402,15 +413,17 @@ function redownloadTask(t) {
 }
 function deleteTask(t) {
   clearRetryTimer(t); // 删除的不重试
-  if (t.state === 'downloading') {
-    t.deleteRequested = true;
-    window.api.stopDownload(t.url);
-  }
+  // 不管什么状态都停后台 job：主页整列表 job/准备阶段 job 状态可能不是 downloading，
+  // 只按状态停会漏杀，条目没了后台还在下（孤儿下载）。
+  t.deleteRequested = true;
+  window.api.stopDownload(t.url);
+  window.api.cancelExtract(t.url);
   tasks = tasks.filter((x) => x !== t);
   persistDone();
   renderTasks();
 }
 function updateSelBtn() {
+  persistActive();
   const n = tasks.filter((t) => t.checked !== false &&
     (t.state === 'waiting' || t.state === 'paused')).length;
   $('btnDownloadSel').disabled = n === 0;
@@ -422,6 +435,31 @@ function persistDone() {
     const done = tasks.filter((t) => t.state === 'done' || t.state === 'skipped')
       .slice(-200).map((t) => ({ ...t, pct: 100, retryTimer: null, retryCountdown: 0 }));
     localStorage.setItem('langchi-done', JSON.stringify(done));
+  } catch { /* ignore */ }
+}
+let lastPersistActive = '';
+function persistActive() {
+  try {
+    const active = tasks.filter((t) => t.state !== 'done' && t.state !== 'skipped')
+      .slice(-500).map((t) => ({ ...t, retryTimer: null, retryCountdown: 0,
+        pauseRequested: false, deleteRequested: false }));
+    const json = JSON.stringify(active);
+    if (json === lastPersistActive) return;
+    lastPersistActive = json;
+    localStorage.setItem('langchi-active', json);
+  } catch { /* ignore */ }
+}
+function restoreActive() {
+  try {
+    const active = JSON.parse(localStorage.getItem('langchi-active') || '[]');
+    for (const t of active) {
+      if (findTask(t)) continue;
+      // 重启/更新后未完成任务恢复到列表，统一暂停状态，用户点继续/全部开始再下（断点续传）
+      if (t.state !== 'failed') t.state = 'paused';
+      t.pct = t.pct || 0; t.speed = ''; t.eta = ''; t.stage = '';
+      tasks.push(t);
+    }
+    if (active.length) writeLog(`已恢复 ${active.length} 条未完成任务（暂停状态，点全部开始继续）`);
   } catch { /* ignore */ }
 }
 function restoreDone() {
@@ -443,11 +481,11 @@ function upsertTasks(rows, state, opts = {}) {
     if (old) {
       existing++;
       if (state !== 'failed') clearRetryTimer(old);
-      const keep = (old.state === 'done' || old.state === 'skipped') ? old.state : want;
+      const keep = (old.state === 'done' || old.state === 'skipped' || old.state === 'downloading') ? old.state : want;
       Object.assign(old, r, { state: keep });
       if (keep === 'skipped' && want === 'skipped') skipped++;
     } else {
-      tasks.push({ ...r, state: want, pct: want === 'skipped' ? 100 : 0, checked: true });
+      tasks.push({ ...r, fromHome: r.fromHome || mode === 'home', state: want, pct: want === 'skipped' ? 100 : 0, checked: true });
       added++;
       if (want === 'skipped') skipped++;
     }
@@ -463,12 +501,20 @@ function concurrentLimit() {
   return Math.max(1, Math.min(10, Number($('numConcurrent').value) || settings.concurrentDownloads || 3));
 }
 async function downloadOne(next) {
+  // 主页/频道链接不整包下载：先提取成每条视频列表，条目与 job 一一绑定逐条下，
+  // 进度/速度/状态在列表里逐条看得到（用户定的主页模式标准）。
+  if (isHomeUrl(next.url)) {
+    tasks = tasks.filter((x) => x !== next);
+    renderTasks();
+    doExtract([next.url], { autoDownload: true });
+    return;
+  }
   activeDownloads.add(next);
   next.state = 'downloading';
   next.pauseRequested = false; next.deleteRequested = false;
   next.stage = '解析中'; next.pct = 0; next.speed = ''; next.eta = '';
   renderTasks();
-  const r = await window.api.startDownload([next.url], next.fromHome ? 'home' : 'link',
+  const r = await window.api.startDownload([next.url], 'link', // 一条一 job，进度按 url 绑回本条目
     Number($('cmbLimit').value) || 0,
     { useSourceCookies: !!next.useSourceCookies, forceRedownload: !!next.forceRedownload });
   next.forceRedownload = false;
@@ -514,6 +560,7 @@ function pauseTask(t) {
 }
 
 async function doExtract(urlsArg, opts) {
+  if (opts && opts.autoDownload) extractAutoDownload = true;
   let urls = urlsArg || extractUrls($('txtLinks').value);
   if (!urls.length) { alert('先把视频链接贴进上面的框里，一行一条。'); return; }
   if (mode === 'home') urls = urls.map(normalizeHomeUrl);
@@ -566,6 +613,7 @@ async function doExtract(urlsArg, opts) {
   }
   tasks = tasks.filter((t) => t.state !== 'parsing');
   upsertTasks(r.rows, 'waiting', { notify: !!r.cached });
+  if (extractAutoDownload) { extractAutoDownload = false; runQueue(); }
   (r.errors || []).forEach((e) => writeLog('提取失败：' + e));
   if (r.rows.length) {
     setStatus(`提取到 ${r.rows.length} 条${r.cached ? '（缓存）' : ''}，勾选后点「下载选中」${mode === 'home' ? '，浏览量/时间后台补齐中' : ''}`);
@@ -614,6 +662,17 @@ function setClipboardWatch(on) {
   }, 1500);
 }
 
+async function reconcileJobs() {
+  try {
+    const urls = await window.api.listDownloads();
+    for (const url of urls || []) {
+      if (!tasks.find((t) => t.url === url)) {
+        writeLog('发现列表外后台下载，已停止：' + url);
+        window.api.stopDownload(url);
+      }
+    }
+  } catch { /* ignore */ }
+}
 async function init() {
   const { settings: s, version } = await window.api.getState();
   settings = s;
@@ -644,7 +703,9 @@ async function init() {
   $('chkClipboard').checked = !!settings.watchClipboard;
   $('cmbLimit').value = String(settings.limitSet ? (settings.limit ?? 0) : 0); // 老默认50迁移成全部
   if (settings.links) $('txtLinks').value = settings.links;
+  restoreActive();
   restoreDone();
+  reconcileJobs();
   setMode(settings.mode === 'home' ? 'home' : 'link');
   if ($('chkClipboard').checked) setClipboardWatch(true);
 
@@ -692,6 +753,7 @@ async function init() {
   $('btnDirect').addEventListener('click', async () => {
     const urls = extractUrls($('txtLinks').value).map((u) => (mode === 'home' ? normalizeHomeUrl(u) : u));
     if (!urls.length) { alert('先把视频链接贴进上面的框里，一行一条。'); return; }
+    if (mode === 'home') { doExtract(urls, { autoDownload: true }); return; } // 先出列表逐条下，不整包
     await save(collectSettings());
     let fresh = urls;
     if (mode === 'link') {
@@ -809,12 +871,19 @@ async function init() {
   window.api.on('log', writeLog);
   window.api.on('download:destination', () => {});
   const taskByUrl = (url) => tasks.find((t) => t.url === url);
+  const orphanStopped = new Set();
+  const stopOrphan = (url) => {
+    if (!url || orphanStopped.has(url)) return;
+    orphanStopped.add(url);
+    writeLog('发现列表外后台下载，已停止：' + url);
+    window.api.stopDownload(url);
+  };
   window.api.on('download:progress', ({ url, pct, speed, eta }) => {
     const t = taskByUrl(url);
     if (t) {
       t.pct = Number(pct); t.speed = speed; t.eta = eta; t.stage = '下载中';
       renderTasks();
-    }
+    } else stopOrphan(url); // 列表没这条还在下=孤儿，停掉
   });
   window.api.on('download:stage', ({ url, stage }) => {
     const t = taskByUrl(url);
@@ -824,6 +893,7 @@ async function init() {
     // 先出一条显示一条：去掉该链接的解析占位，换上真实条目
     tasks = tasks.filter((t) => !(t.state === 'parsing' && t.url === sourceUrl));
     upsertTasks(rows, 'waiting', { notify: mode === 'home' });
+    if (extractAutoDownload) runQueue(); // 主页直接下载：出一条下一条，逐条进度可见
   });
   window.api.on('extract:error', ({ sourceUrl, error, noRetry }) => {
     const t = tasks.find((x) => x.state === 'parsing' && x.url === sourceUrl);
