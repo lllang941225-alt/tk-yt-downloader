@@ -608,7 +608,7 @@ async function doExtract(urlsArg, opts) {
   }
   // 解析成功的链接清零重试次数；失败的已由 extract:error 转失败+排重试
   for (const row of r.rows) {
-    const t = tasks.find((x) => x.url === row.url);
+    const t = findTask({ url: row.url });
     if (t) t.retryCount = 0;
   }
   tasks = tasks.filter((t) => t.state !== 'parsing');
@@ -844,7 +844,7 @@ async function init() {
   $('cmbFormat').addEventListener('change', renderTasks);
 
   window.api.on('task:retry-source', ({ url, count }) => {
-    const t = tasks.find((x) => x.url === url);
+    const t = findTask({ url });
     if (!t) return;
     writeLog(`已打开源网页刷新状态（抓到 ${count} 条 Cookies），自动重试：${t.title}`);
     clearRetryTimer(t);
@@ -860,17 +860,19 @@ async function init() {
     }
   });
   window.api.on('task:delete', (url) => {
-    const t = tasks.find((x) => x.url === url);
+    const t = findTask({ url });
     if (t) deleteTask(t);
   });
   window.api.on('task:redownload', (url) => {
-    const t = tasks.find((x) => x.url === url);
+    const t = findTask({ url });
     if (t) redownloadTask(t);
   });
   window.api.on('status', setStatus);
   window.api.on('log', writeLog);
   window.api.on('download:destination', () => {});
-  const taskByUrl = (url) => tasks.find((t) => t.url === url);
+  // 进度事件按视频 ID 匹配条目（watch?v= / youtu.be / shorts 同视频算一条），
+  // 不能只认 url 全等，主页条目 url 形式与 job url 不同时进度就绑不上。
+  const taskByUrl = (url) => findTask({ url });
   const orphanStopped = new Set();
   const stopOrphan = (url) => {
     if (!url || orphanStopped.has(url)) return;
@@ -878,16 +880,26 @@ async function init() {
     writeLog('发现列表外后台下载，已停止：' + url);
     window.api.stopDownload(url);
   };
+  let progressRenderTimer = null;
+  const renderProgressSoon = () => { // 进度行很密，合并渲染免得大列表卡
+    if (progressRenderTimer) return;
+    progressRenderTimer = setTimeout(() => { progressRenderTimer = null; renderTasks(); }, 200);
+  };
   window.api.on('download:progress', ({ url, pct, speed, eta }) => {
     const t = taskByUrl(url);
     if (t) {
-      t.pct = Number(pct); t.speed = speed; t.eta = eta; t.stage = '下载中';
-      renderTasks();
+      if (t.state !== 'done' && t.state !== 'skipped') t.state = 'downloading';
+      t.pct = Number(pct); t.speed = speed || ''; t.eta = eta || ''; t.stage = '下载中';
+      renderProgressSoon();
     } else stopOrphan(url); // 列表没这条还在下=孤儿，停掉
   });
   window.api.on('download:stage', ({ url, stage }) => {
     const t = taskByUrl(url);
-    if (t && t.stage !== stage) { t.stage = stage; renderTasks(); }
+    if (t && (t.stage !== stage || t.state === 'waiting')) {
+      t.stage = stage;
+      if (t.state === 'waiting') t.state = 'downloading';
+      renderTasks();
+    }
   });
   window.api.on('extract:row', ({ sourceUrl, rows }) => {
     // 先出一条显示一条：去掉该链接的解析占位，换上真实条目
@@ -950,7 +962,7 @@ async function init() {
     else if (done < total) setStatus(`正在解析：还剩 ${total - done}/${total} 条 · 已用 ${elapsed} 秒（单条 60 秒超时自动重试）`);
   });
   window.api.on('extract:enrich', (row) => {
-    const t = tasks.find((x) => x.url === row.url);
+    const t = findTask({ url: row.url });
     if (t) { Object.assign(t, row, { state: t.state }); renderTasks(); }
   });
 }

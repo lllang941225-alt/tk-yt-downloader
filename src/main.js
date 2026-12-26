@@ -1280,10 +1280,17 @@ function handleDlLine(line, job) {
   let m = line.match(/\[download\]\s+Destination:\s+(.+)$/);
   if (m) send('download:stage', { url: job.url, stage: '连接中' });
   if (m) { job.lastDestination = m[1].trim(); send('download:destination', { url: job.url, path: job.lastDestination }); log(line); return; }
-  m = line.match(/\[download\]\s+([\d.]+)%\s+of\s+~?\s*(\S+)\s+at\s+(\S+)\s+ETA\s+(\S+)/);
+  // 进度行速度可能是 "Unknown B/s"（两个词）或 "1.23MiB/s"，ETA 也可能是 Unknown，
+  // 旧正则只认单个词速度，整行匹配失败只进日志，条目进度条不动（v5.0.18 修）。
+  m = line.match(/\[download\]\s+([\d.]+)%\s+of\s+~?\s*(\S+)(?:\s+at\s+(.+?)\s+ETA\s+(\S+))?/);
   if (m) {
+    const speed = (m[3] || '').trim();
+    const eta = (m[4] || '').trim();
+    if (Number(m[1]) >= 100) job.completed = true;
     send('download:stage', { url: job.url, stage: '下载中' });
-    send('download:progress', { url: job.url, pct: m[1], speed: m[3], eta: m[4] });
+    send('download:progress', { url: job.url, pct: m[1],
+      speed: /^Unknown/i.test(speed) ? '' : speed,
+      eta: /^Unknown/i.test(eta) ? '' : eta, size: m[2] });
     return;
   }
   if (/has already been downloaded|already been recorded in the archive/.test(line)) {
