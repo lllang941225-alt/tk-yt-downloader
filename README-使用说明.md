@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.22（Electron 版）
+# 浪驰下载器 v5.0.23（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.22.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.23.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + QuickJS，约 110MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -31,6 +31,10 @@ v5 之后的新版本在软件内在线更新。
 
 - 无代码签名，首次打开 Windows SmartScreen 可能拦截，点「更多信息 → 仍要运行」。
 - 批量扒主页别太猛，防平台限流。
+
+## v5.0.23 Cookies 解密接口回退修复
+
+- langchi-elevator.exe 新旧 IElevator 接口逐个尝试（先新后旧）：此前两个接口一起转换，旧接口在新版 Chrome 上转换失败（InvalidCast / TYPE_E_CANTLOADLIBRARY）会直接报错，新接口根本没机会试。COM 对象改 CoCreateInstance 本地服务器方式创建，PowerShell 兜底同步。
 
 ## v5.0.22 Cookies 解密修复
 
