@@ -1008,22 +1008,6 @@ async function init() {
   $('cmbQuality').addEventListener('change', renderTasks);
   $('cmbFormat').addEventListener('change', renderTasks);
 
-  window.api.on('task:retry-source', ({ url, count }) => {
-    const t = findTask({ url });
-    if (!t) return;
-    writeLog(`已打开源网页刷新状态（抓到 ${count} 条 Cookies），自动重试：${t.title}`);
-    clearRetryTimer(t);
-    t.retryCount = 0;
-    t.useSourceCookies = true;
-    if (t.state === 'done' || t.state === 'skipped') { redownloadTask(t); return; }
-    if (t.retryKind === 'parse' && t.state === 'failed') {
-      doExtract([t.url], { force: true, useSourceCookies: true });
-    } else {
-      t.state = 'waiting';
-      renderTasks();
-      runQueue();
-    }
-  });
   window.api.on('task:delete', (url) => {
     const t = findTask({ url });
     if (t) deleteTask(t);

@@ -369,7 +369,7 @@ function commonArgs(withCookies = true, opts = {}) {
   }
   if (effectiveProxy) args.push('--proxy', effectiveProxy);
   if (withCookies && opts.useSourceCookies && hasSourceCookies()) {
-    // 右键「打开源网页并重试」抓的访客 cookies，优先用它（过机器人验证/刷新状态）
+    // 旧版源网页捕获的 cookies（v5.0.29 起不再捕获，仅兼容已有文件）
     args.push('--cookies', sourceCookiesFile());
   } else if (withCookies && hasCookies()) {
     const cb = effectiveCookiesBrowser();
@@ -473,20 +473,23 @@ function logCookieHint() {
   cookieHintLogged = true;
   const b = settings.cookiesBrowser || 'chrome';
   const name = b.charAt(0).toUpperCase() + b.slice(1);
-  log(`${name} 开着读不到登录状态，已自动不用 Cookies 下载；需要登录的视频请关掉 ${name} 再试`);
+  log(`${name} 登录状态这次没读到，已自动不用 Cookies 下载；` +
+    (cookieLoginHint || `确认 ${name} 里已登录 YouTube 账号后重试（不用关浏览器）`));
 }
 
 function friendlyError(errText) {
   const e = String(errText || '');
   if (/LANGCHI_TIMEOUT/.test(e)) return '解析超时（网络不通或被限流），确认代理/TUN 开着，等自动重试';
   if (/LANGCHI_STALL/.test(e)) return '下载卡死（长时间没进度），已自动重试';
-  if (isCookieDbError(e)) return '读不到 Chrome 登录状态（Chrome 开着锁 Cookie 库）；这个视频需要登录，请关掉 Chrome 再试';
+  if (isCookieDbError(e)) return '读不到浏览器登录状态；' +
+    (cookieLoginHint || '确认 Chrome 里已登录 YouTube 账号后重试（不用关浏览器）');
   if (/cookies/i.test(e)) return settings.cookiesBrowser === 'file'
     ? 'Cookies 文件读不了或已过期，重新导出 cookies.txt 再选进来'
-    : '读取浏览器 Cookies 失败，关掉浏览器再试，或设置里 Cookies 改「文件」导入 cookies.txt';
+    : '读取浏览器 Cookies 失败；' +
+      (cookieLoginHint || '确认 Chrome 里已登录账号后重试，或设置里 Cookies 改「文件」导入 cookies.txt');
   if (/Unsupported URL/.test(e)) return '这个链接不支持，换个视频链接试试';
   if (/Private video|private account|This video is private/.test(e)) return '这是私密视频/账号，需要登录 Cookies 才能下（设置里选文件或浏览器）';
-  if (/Sign in to confirm|age-restricted|age restricted|login required|Login required/.test(e)) return 'YouTube 机器人验证（出口 IP 被盯上）：已自动带 PO Token 重试，仍不行就 Cookies 选 chrome、右键打开源网页并重试，或换节点 IP';
+  if (/Sign in to confirm|age-restricted|age restricted|login required|Login required/.test(e)) return 'YouTube 机器人验证（出口 IP 被盯上）：已自动带 PO Token 重试，仍不行就 Cookies 选 chrome、右键「打开来源网页」在 Chrome 登录/刷新后回软件重试，或换节点 IP';
   if (/HTTP Error 403/.test(e)) return '平台拒绝了（403），更新内核或换 Cookies 再试';
   if (/HTTP Error 404|Video unavailable|not available/.test(e)) return '视频不存在或已被删除';
   if (/HTTP Error 429|rate.?limit|Too Many Requests/.test(e)) return '请求太频繁被限流了，等几分钟再试';
@@ -629,7 +632,7 @@ async function extractWithFallback(url, baseArgs, fast, opts = {}) {
       opts.onLine ? { onLine: opts.onLine, idleMs: EXTRACT_TIMEOUT_MS } : {});
   }
   const done = (x) => x && (x.parsed || x.timedOut || x.cancelled);
-  // 0) 源网页重试：先带刚抓的访客 cookies
+  // 0) 旧版源网页 cookies 兼容路径
   if (opts.useSourceCookies && hasSourceCookies()) {
     r = await run(true, fast) || r;
     if (done(r)) return r;
@@ -1167,14 +1170,84 @@ function copyLockedFile(src, dst) {
     es.on('close', (code) => resolve(fs.existsSync(dst) && fs.statSync(dst).size > 0
       ? '' : (err.trim().split(/\r?\n/).filter(Boolean).pop() || `esentutl 退出码 ${code}`)));
   });
+  const validCopy = () => {
+    try {
+      if (!fs.existsSync(dst) || fs.statSync(dst).size === 0) return false;
+      // Cookies 主库校验 SQLite 文件头，复制到一半/被截断的副本直接判无效重试
+      if (path.basename(src) === 'Cookies') {
+        const fd = fs.openSync(dst, 'r');
+        const head = Buffer.alloc(16);
+        fs.readSync(fd, head, 0, 16, 0);
+        fs.closeSync(fd);
+        return head.toString('latin1') === 'SQLite format 3\0';
+      }
+      return true;
+    } catch { return false; }
+  };
   return (async () => {
-    try { fs.copyFileSync(src, dst); return ''; } catch { /* 锁库，走共享读 */ }
-    const e1 = await tryPs();
-    if (!e1) return '';
-    const e2 = await tryEsentutl();
-    if (!e2) return '';
-    return `共享读复制失败（${e1}）；esentutl 卷影复制也失败（${e2}）`;
+    // 浏览器开着时库在持续写入，偶尔复制到不一致状态：整链重试 3 次再降级
+    let lastErr = '';
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try { fs.copyFileSync(src, dst); if (validCopy()) return ''; }
+      catch { /* 锁库，走共享读 */ }
+      const e1 = await tryPs();
+      if (!e1 && validCopy()) return '';
+      const e2 = await tryEsentutl();
+      if (!e2 && validCopy()) return '';
+      lastErr = `共享读复制失败（${e1 || '副本校验不过'}）；esentutl 卷影复制也失败（${e2 || '副本校验不过'}）`;
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 400 * attempt));
+    }
+    return `${lastErr}（已重试 3 次）`;
   })();
+}
+
+// 浏览器开着时最新登录状态可能只在 -wal 里还没写回主库，只复制主库会读到
+// 旧状态、表现为 Cookies 过期。所以主库+-wal 一起共享复制；-shm 不复制
+// （含进程间锁状态，删掉让 SQLite 打开副本时自己重建并回放 WAL）。
+async function copyCookieDbSet(dbSrc, dbCopy) {
+  for (const suffix of ['-wal', '-shm']) {
+    try { fs.unlinkSync(dbCopy + suffix); } catch { /* 无旧副本 */ }
+  }
+  const err = await copyLockedFile(dbSrc, dbCopy);
+  if (err) return err;
+  if (fs.existsSync(dbSrc + '-wal')) {
+    const walErr = await copyLockedFile(dbSrc + '-wal', dbCopy + '-wal');
+    if (walErr) log(`Cookies -wal 复制失败（${walErr}），先用主库副本，可能读到稍旧的登录状态`);
+  }
+  return '';
+}
+// 现读后的登录状态结论，供日志和失败提示用：''=正常，其余是给用户看的人话
+let cookieLoginHint = '';
+const LOGIN_COOKIE_NAMES = {
+  youtube: ['LOGIN_INFO', 'SID', 'HSID', 'SSID', 'APISID', 'SAPISID',
+    '__Secure-1PSID', '__Secure-3PSID'],
+  tiktok: ['sessionid', 'sessionid_ss', 'sid_tt'],
+};
+function checkLoginCookies(cookies, browser) {
+  const name = browser === 'edge' ? 'Edge' : 'Chrome';
+  const now = Math.floor(Date.now() / 1000);
+  const parts = [];
+  for (const [site, names] of Object.entries(LOGIN_COOKIE_NAMES)) {
+    const domains = site === 'youtube' ? ['google.com', 'youtube.com'] : ['tiktok.com'];
+    const found = cookies.filter((c) => names.includes(c.name) &&
+      domains.some((d) => c.domain.includes(d)));
+    if (!found.length) continue;
+    const alive = found.filter((c) => !c.expirationDate || c.expirationDate > now);
+    if (!alive.length) {
+      const latest = Math.max(...found.map((c) => c.expirationDate || 0));
+      parts.push(`${site === 'youtube' ? 'YouTube' : 'TikTok'} 登录 Cookies 已过期` +
+        `（到期 ${new Date(latest * 1000).toLocaleString('zh-CN')}），请在 ${name} 打开` +
+        `${site === 'youtube' ? ' youtube.com' : ' tiktok.com'} 重新登录账号后再试`);
+    }
+  }
+  const hasYt = cookies.some((c) => LOGIN_COOKIE_NAMES.youtube.includes(c.name));
+  if (!hasYt && !parts.length) {
+    parts.push(`现读的 Cookies 里没有 YouTube 登录信息：${name} 里可能没登录或已退出，` +
+      `请在 ${name} 打开 youtube.com 登录账号后再试（不用关浏览器）`);
+  }
+  cookieLoginHint = parts.join('；');
+  if (cookieLoginHint) log(cookieLoginHint);
+  return cookieLoginHint;
 }
 
 let prepareCookiesPromise = null;
@@ -1248,17 +1321,36 @@ async function prepareBrowserCookiesInner() {
     const dbCopy = path.join(userData(), 'cookies-db-copy.sqlite');
     fs.mkdirSync(userData(), { recursive: true });
     stage = '复制 Cookies 库';
-    const copyErr = await copyLockedFile(dbSrc, dbCopy);
-    if (copyErr) throw new Error(copyErr);
-    stage = '读 Cookies 数据库';
     const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(dbCopy, { readOnly: true });
-    const rows = db.prepare(
-      // expires_utc 是 Chrome 微秒时间戳（int64，远超 JS 安全整数），CAST 成文本再用 BigInt 算
-      "SELECT host_key, name, value, encrypted_value, path, CAST(expires_utc AS TEXT) AS expires_utc, is_secure, is_httponly " +
-      "FROM cookies WHERE host_key LIKE '%youtube.com' OR host_key LIKE '%google.com' " +
-      "OR host_key LIKE '%tiktok.com'").all();
-    db.close();
+    let rows = null; let lastDbErr = '';
+    // 复制+完整性校验+查询整段重试：浏览器正写入时副本可能不一致，
+    // quick_check 不过就重新复制，最多 3 次，失败原因逐次写日志再降级。
+    for (let attempt = 1; attempt <= 3 && !rows; attempt++) {
+      const copyErr = await copyCookieDbSet(dbSrc, dbCopy);
+      if (copyErr) { lastDbErr = copyErr; }
+      else {
+        try {
+          stage = '读 Cookies 数据库';
+          // 副本以读写打开：让 SQLite 回放 -wal 里的最新登录状态
+          const db = new DatabaseSync(dbCopy);
+          const check = db.prepare('PRAGMA quick_check').get();
+          const checkVal = check ? Object.values(check)[0] : '';
+          if (checkVal !== 'ok') throw new Error(`副本完整性校验不过（${checkVal}）`);
+          rows = db.prepare(
+            // expires_utc 是 Chrome 微秒时间戳（int64，远超 JS 安全整数），CAST 成文本再用 BigInt 算
+            "SELECT host_key, name, value, encrypted_value, path, CAST(expires_utc AS TEXT) AS expires_utc, is_secure, is_httponly " +
+            "FROM cookies WHERE host_key LIKE '%youtube.com' OR host_key LIKE '%google.com' " +
+            "OR host_key LIKE '%tiktok.com'").all();
+          db.close();
+        } catch (e) { lastDbErr = e.message; }
+      }
+      if (!rows && attempt < 3) {
+        log(`Cookies 库复制/校验第 ${attempt} 次失败（${lastDbErr}），重试`);
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
+    }
+    if (!rows) throw new Error(`${lastDbErr}（已重试 3 次，降级原有方式；` +
+      '浏览器不用关，可改 Cookies「文件」导入 cookies.txt）');
     stage = '解密 Cookies';
     const cookies = [];
     let failed = 0; let v20Failed = 0;
@@ -1300,6 +1392,7 @@ async function prepareBrowserCookiesInner() {
     }
     fs.writeFileSync(browserCookiesFile(), toNetscape(cookies), 'utf8');
     browserCookiesAt = Date.now();
+    checkLoginCookies(cookies, browser);
     log(`已现读 ${browser} 登录 Cookies ${cookies.length} 条` +
       (appBoundKey ? '（含 v20 app-bound 解密）' : '') +
       (failed ? `（${failed} 条解不开已跳过，其中 v20 加密 ${v20Failed} 条` +
@@ -1893,70 +1986,18 @@ ipcMain.handle('cookies:pick', async () => {
   } catch { warning = '这个文件读不了，换个 cookies.txt 试试。'; }
   return { path: file, warning };
 });
-// 条目右键菜单（v5.0.8）：打开源网页并重试（内置窗口刷访客状态抓 cookies）/
-// 在浏览器打开/复制链接/打开保存文件夹/删除。模拟 CR「跳过去就能下」：
-// 页面加载完自动抓该 session 的 cookies 写 cookies.txt，然后自动重试该条。
-function toNetscape(cookies) {
-  const lines = ['# Netscape HTTP Cookie File', '# Generated by langchi-downloader source window', ''];
-  for (const c of cookies) {
-    const includeSub = c.domain.startsWith('.') ? 'TRUE' : 'FALSE';
-    const expiry = c.expirationDate ? Math.floor(c.expirationDate) : 0;
-    lines.push(`${c.httpOnly ? '#HttpOnly_' : ''}${c.domain}\t${includeSub}\t${c.path || '/'}\t` +
-      `${c.secure ? 'TRUE' : 'FALSE'}\t${expiry}\t${c.name}\t${c.value}`);
-  }
-  return lines.join('\n') + '\n';
-}
-async function captureSourceCookies() {
-  const ses = session.fromPartition('persist:langchi-source');
-  const all = await ses.cookies.get({});
-  const cookies = all.filter((c) =>
-    ['youtube.com', 'google.com', 'tiktok.com'].some(
-      (d) => c.domain === d || c.domain.endsWith('.' + d)));
-  if (cookies.length) {
-    fs.mkdirSync(userData(), { recursive: true });
-    fs.writeFileSync(sourceCookiesFile(), toNetscape(cookies), 'utf8');
-  }
-  return cookies.length;
-}
-let sourceWindow = null;
-function openSourceAndRetry(url) {
-  if (!/^https?:\/\//i.test(String(url || ''))) return;
-  if (sourceWindow && !sourceWindow.isDestroyed()) sourceWindow.close();
-  const ses = session.fromPartition('persist:langchi-source');
-  ses.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
-    '(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36');
-  const w = new BrowserWindow({
-    width: 1020, height: 780,
-    title: '源网页（加载完自动关闭并重试；如有验证请先完成，再关窗口）',
-    icon: path.join(__dirname, 'assets', 'icon.png'),
-    webPreferences: {
-      partition: 'persist:langchi-source', nodeIntegration: false, contextIsolation: true,
-    },
-  });
-  sourceWindow = w;
-  w.webContents.setWindowOpenHandler(() => ({ action: 'allow' }));
-  let finished = false;
-  const finish = async () => {
-    if (finished) return;
-    finished = true;
-    const count = await captureSourceCookies().catch(() => 0);
-    log(`源网页已打开，抓到 ${count} 条 Cookies，自动重试该条`);
-    if (!w.isDestroyed()) w.close();
-    send('task:retry-source', { url, count });
-  };
-  // 页面加载完等 4 秒让访客 cookies 落盘，然后自动关窗重试；
-  // 用户手动关窗（比如先做完验证）也立刻抓取重试。
-  w.webContents.once('did-finish-load', () => setTimeout(finish, 4000));
-  w.on('closed', () => { sourceWindow = null; finish(); });
-  w.loadURL(url);
-}
+// 条目右键菜单（v5.0.29 CR 式「打开来源网页」）：用系统默认浏览器
+// 打开该视频源地址，用户在 Chrome 登录/刷新后回软件点继续/重试，
+// 下载时现读最新 Cookies。不再用内置登录窗口捕获那套。
 ipcMain.handle('task:menu', (_e, url) => {
   const menu = Menu.buildFromTemplate([
-    { label: '打开源网页并重试', click: () => openSourceAndRetry(url) },
-    { label: '重新下载', click: () => send('task:redownload', url) },
-    { label: '在浏览器打开', click: () => {
-        if (/^https?:\/\//i.test(String(url || ''))) shell.openExternal(url);
+    { label: '打开来源网页', click: () => {
+        if (/^https?:\/\//i.test(String(url || ''))) {
+          shell.openExternal(url);
+          log('已在浏览器打开来源网页：在 Chrome 登录/刷新该视频后，回软件点继续/重试即可（现读最新 Cookies）');
+        }
       } },
+    { label: '重新下载', click: () => send('task:redownload', url) },
     { label: '复制链接', click: () => clipboard.writeText(String(url || '')) },
     { label: '打开保存文件夹', click: () => {
         fs.mkdirSync(settings.outputDir, { recursive: true });
