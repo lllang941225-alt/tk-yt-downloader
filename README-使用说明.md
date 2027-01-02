@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.31（Electron 版）
+# 浪驰下载器 v5.0.32（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.31.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.32.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + QuickJS，约 110MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -31,6 +31,10 @@ v5 之后的新版本在软件内在线更新。
 
 - 无代码签名，首次打开 Windows SmartScreen 可能拦截，点「更多信息 → 仍要运行」。
 - 批量扒主页别太猛，防平台限流。
+
+## v5.0.32 Cookies 现读再排查：helper 改名 v2 + 直读/卷影兜底 + 结果汇总
+
+真机 v5.0.31 仍报读取 Cookies 失败且日志只剩失败行。排查：更新包内 helper 是新的、运行时路径也对，但旧版每轮 3 次重试 x 3 种复制法刷屏，Win32 diag 被埋；活动 Profile 的 Cookies 库被 Chrome 独占锁，普通共享读和无 SeBackupPrivilege 的备份语义都绕不过。现改：helper 改名 langchi-elevator-v2.exe（更新写新文件名不与旧文件占用撞名），运行时 version 探针日志写清实际 helper 路径/大小/版本；在线更新改临时文件+改名原子替换、占用时旧文件改名让位、写后校验大小；现读顺序改直读原库（只读打开）→ 复制副本 → VSS 系统卷影副本（弹一次管理员授权点「是」，拒绝后本次运行不再弹）；每个候选只试一轮、每步一行日志，最后单行「Cookies 现读结果：成功/失败 卡在…」汇总并写 userData/cookies-last-result.txt；失败 45 秒负缓存防每个任务重跑刷屏。
 
 ## v5.0.31 Cookies 复制改 Win32 + 修 toNetscape 未定义
 

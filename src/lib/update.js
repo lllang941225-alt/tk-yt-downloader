@@ -190,7 +190,23 @@ function applyUpdate(entries, appDir, backupDir) {
         continue;
       }
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, e.data);
+      // 原子替换（v5.0.32）：先写临时文件再改名；目标被占用（杀毒扫描/
+      // 旧 helper 进程）时把旧文件改名让位再换新，Windows 允许改名
+      // 正在运行的 exe。写后校验大小，替换没生效当场报错回滚，
+      // 不再出现版本号升了但 helper 还是旧的。
+      const tmp = `${dest}.upd-${process.pid}`;
+      fs.writeFileSync(tmp, e.data);
+      try {
+        fs.renameSync(tmp, dest);
+      } catch {
+        const aside = `${dest}.old-${Date.now()}`;
+        try { fs.renameSync(dest, aside); } catch { /* 目标不存在 */ }
+        fs.renameSync(tmp, dest);
+        try { fs.unlinkSync(aside); } catch { /* 占用中，下次启动再清 */ }
+      }
+      if (fs.statSync(dest).size !== e.data.length) {
+        throw new Error(`更新文件替换后大小不对：${e.name}`);
+      }
     }
   } catch (err) {
     try { copyDirSync(backupDir, appDir); } catch { /* best effort */ }
