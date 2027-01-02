@@ -1162,14 +1162,16 @@ function dpapiUnprotect(base64) {
   });
 }
 
-// Windows 共享读复制被 Chrome 锁住的 Cookies 库（v5.0.30 一次排查复制链）：
-// 主路 Node fs 流式复制——libuv 在 Windows 以 FILE_SHARE_READ|WRITE|DELETE
-// 打开源文件，等价 .NET FileStream(FileShare.ReadWrite|Delete)，不经
-// PowerShell（免 AMSI/受限语言/代码页乱码）。逐块读、锁冲突短重试
-// （SQLite 写事务的字节锁是瞬时的）；写临时文件校验后原子改名，
-// 不碰可能被上一轮 DatabaseSync 占着的旧副本。兜底 PowerShell 同共享模式
-// （UTF-8 输出+超时）。esentutl /vss 在真机报 JET_wrnNyi 不可用，已移除，
-// 不再当降级路刷屏。返回 ''=成功，其余是中文失败原因（自检日志用）。
+// Windows 共享读复制被 Chrome 锁住的 Cookies 库（v5.0.31 再排查）：
+// v5.0.30 真机日志 Node fs.openSync 报 EBUSY、PowerShell FileShare 兜底
+// 报「正由另一进程使用」——Chrome 的打开方式不给普通共享读。主路改
+// langchi-elevator.exe copy 模式：Win32 CreateFileW GENERIC_READ +
+// FILE_SHARE_READ|WRITE|DELETE + FILE_FLAG_BACKUP_SEMANTICS，并尝试启用
+// SeBackupPrivilege（管理员账号 token 里有），绕开共享/ACL 检查；
+// 锁冲突（32/33）短重试，每次尝试的 Win32 错误码打日志。Node 流式复制、
+// PowerShell 同共享模式退为兜底。写临时文件校验后原子改名，不碰可能被
+// 上一轮 DatabaseSync 占着的旧副本。esentutl 已移除。返回 ''=成功，
+// 其余是中文失败原因（自检日志用）。
 function copyLockedFile(src, dst) {
   const validCopy = (f) => {
     try {
@@ -1193,6 +1195,27 @@ function copyLockedFile(src, dst) {
       catch { try { fs.unlinkSync(tmp); } catch { /* 无 */ } return false; }
     }
   };
+  const tryHelper = () => new Promise((resolve) => {
+    const exe = path.join(__dirname, 'assets', 'langchi-elevator.exe');
+    if (!fs.existsSync(exe)) { resolve('langchi-elevator.exe 不存在'); return; }
+    const p = spawn(exe, ['copy', src, tmp], { windowsHide: true });
+    const chunks = [];
+    const timer = setTimeout(() => { p.kill(); resolve('Win32 复制超时 20 秒'); }, 20000);
+    p.stderr.on('data', (d) => chunks.push(d));
+    p.on('error', (e) => { clearTimeout(timer); resolve(e.message); });
+    p.on('close', (code) => {
+      clearTimeout(timer);
+      const diag = decodeWin(Buffer.concat(chunks)).trim();
+      if (code === 0 && finish()) {
+        if (diag) log(`Cookies 库 Win32 复制：${diag.split(/\r?\n/).join('；')}`);
+        resolve('');
+      } else {
+        try { fs.unlinkSync(tmp); } catch { /* 无 */ }
+        resolve(`Win32 CreateFile 复制失败（退出码 ${code}）` +
+          (diag ? `：${diag.split(/\r?\n/).join('；')}` : ''));
+      }
+    });
+  });
   const tryNode = () => new Promise((resolve) => {
     let srcFd; let dstFd;
     try {
@@ -1255,11 +1278,13 @@ function copyLockedFile(src, dst) {
     for (let attempt = 1; attempt <= 3; attempt++) {
       try { fs.copyFileSync(src, tmp); if (finish()) return ''; }
       catch { try { fs.unlinkSync(tmp); } catch { /* 无 */ } /* 锁库，走共享读 */ }
+      const e0 = await tryHelper();
+      if (!e0) return '';
       const e1 = await tryNode();
       if (!e1) return '';
       const e2 = await tryPs();
       if (!e2) return '';
-      lastErr = `${e1}；PowerShell 兜底也失败（${e2}）`;
+      lastErr = `${e0}；${e1}；PowerShell 兜底也失败（${e2}）`;
       if (attempt < 3) await new Promise((r) => setTimeout(r, 400 * attempt));
     }
     return `${lastErr}（已重试 3 次）`;
@@ -1313,6 +1338,30 @@ function checkLoginCookies(cookies, browser) {
   cookieLoginHint = parts.join('；');
   if (cookieLoginHint) log(cookieLoginHint);
   return cookieLoginHint;
+}
+
+// 解密出的 Cookies 写成 Netscape cookies.txt 给 yt-dlp 用（v5.0.31 补上：
+// 此前只有调用没有定义，真机现读解密成功后报 toNetscape is not defined）。
+// 格式：domain \t 子域 \t path \t secure \t 到期(秒) \t name \t value；
+// httpOnly 用 #HttpOnly_ 前缀（yt-dlp/curl 都认）。值里 tab/换行会破坏
+// 一行一条的格式，先清掉。
+function toNetscape(cookies) {
+  const clean = (v) => String(v == null ? '' : v).replace(/[\t\r\n]/g, '');
+  const lines = ['# Netscape HTTP Cookie File'];
+  for (const c of cookies) {
+    const domain = clean(c.domain);
+    if (!domain || !c.name) continue;
+    lines.push([
+      (c.httpOnly ? '#HttpOnly_' : '') + domain,
+      domain.startsWith('.') ? 'TRUE' : 'FALSE',
+      clean(c.path) || '/',
+      c.secure ? 'TRUE' : 'FALSE',
+      c.expirationDate && c.expirationDate > 0 ? Math.floor(c.expirationDate) : 0,
+      clean(c.name),
+      clean(c.value),
+    ].join('\t'));
+  }
+  return lines.join('\n') + '\n';
 }
 
 let prepareCookiesPromise = null;
