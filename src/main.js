@@ -141,6 +141,17 @@ function send(channel, data) {
 }
 function status(text) { send('status', text); }
 function log(text) { send('log', text); }
+// Windows 子进程（PowerShell 5.1/esentutl/reg）默认按系统代码页（中文机 GBK）
+// 输出，Node 按 UTF-8 读会乱码（v5.0.29 真机日志）。统一收 Buffer 解码：
+// 先严格 UTF-8，失败/含替换符再按 GBK 解。PowerShell 命令里另设 UTF-8 输出。
+function decodeWin(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf || ''));
+  if (!b.length) return '';
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(b); }
+  catch { try { return new TextDecoder('gbk').decode(b); } catch { return b.toString('utf8'); } }
+}
+const PS_UTF8 = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " +
+  "$OutputEncoding=[Text.Encoding]::UTF8; ";
 
 // ---------- engine (yt-dlp / ffmpeg / QuickJS) ----------
 function enginePaths() {
@@ -374,9 +385,15 @@ function commonArgs(withCookies = true, opts = {}) {
   } else if (withCookies && hasCookies()) {
     const cb = effectiveCookiesBrowser();
     if (cb === 'file') args.push('--cookies', settings.cookiesFile);
-    else if ((cb === 'chrome' || cb === 'edge') && fs.existsSync(browserCookiesFile())) {
-      args.push('--cookies', browserCookiesFile()); // 自行解密的，不怕 Chrome 锁库
-    } else args.push('--cookies-from-browser', cb);
+    else if (cb === 'chrome' || cb === 'edge') {
+      // 只用自行现读解密的 cookies 文件，绝不走 yt-dlp --cookies-from-browser：
+      // 新版 Chrome 库被锁+app-bound 加密，yt-dlp 复制必报 Could not copy
+      // Chrome cookie database (#7271)。现读失败/文件不在就不用 Cookies 降级，
+      // 日志已写清原因，不让 yt-dlp 再复制一遍刷屏报错。
+      let ok = false;
+      try { ok = fs.statSync(browserCookiesFile()).size > 0; } catch { /* 无现读文件 */ }
+      if (ok) args.push('--cookies', browserCookiesFile());
+    } else args.push('--cookies-from-browser', cb); // firefox 等无 app-bound
   }
   return args;
 }
@@ -937,14 +954,14 @@ function elevatedCopy(src, dst) {
   return new Promise((resolve, reject) => {
     const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
       { windowsHide: true });
-    let err = '';
+    const errChunks = [];
     const timer = setTimeout(() => { ps.kill(); reject(new Error('管理员授权等待超时')); }, 120000);
-    ps.stderr.on('data', (d) => { err += d; });
+    ps.stderr.on('data', (d) => errChunks.push(d));
     ps.on('error', (e) => { clearTimeout(timer); reject(e); });
     ps.on('close', (code) => {
       clearTimeout(timer);
       if (code === 0 && fs.existsSync(dst)) resolve();
-      else reject(new Error(err.trim().split(/\r?\n/)[0] ||
+      else reject(new Error(decodeWin(Buffer.concat(errChunks)).trim().split(/\r?\n/)[0] ||
         `提权复制退出码 ${code}（可能在 UAC 弹窗点了「否」）`));
     });
   });
@@ -978,15 +995,15 @@ function runElevatorExe(exePath, browser, cipherBuf) {
   return new Promise((resolve, reject) => {
     if (!fs.existsSync(exePath)) return reject(new Error(`${exePath} 不存在`));
     const p = spawn(exePath, [browser, cipherBuf.toString('base64')], { windowsHide: true });
-    let out = ''; let err = '';
+    let out = ''; const errChunks = [];
     const timer = setTimeout(() => { p.kill(); reject(new Error('langchi-elevator 超时 30 秒')); }, 30000);
     p.stdout.on('data', (d) => { out += d; });
-    p.stderr.on('data', (d) => { err += d; });
+    p.stderr.on('data', (d) => errChunks.push(d));
     p.on('error', (e) => { clearTimeout(timer); reject(e); });
     p.on('close', (code) => {
       clearTimeout(timer);
       if (code === 0 && out.trim()) resolve(Buffer.from(out.trim(), 'base64'));
-      else reject(new Error(`langchi-elevator 退出码 ${code}：${err.trim().slice(0, 900) || '无输出'}`));
+      else reject(new Error(`langchi-elevator 退出码 ${code}：${decodeWin(Buffer.concat(errChunks)).trim().slice(0, 900) || '无输出'}`));
     });
   });
 }
@@ -1099,7 +1116,7 @@ public static class LangchiElevator {
     }
   }
 }`;
-  const psCmd = "$ErrorActionPreference='Stop'; " +
+  const psCmd = PS_UTF8 + "$ErrorActionPreference='Stop'; " +
     'try { $cs=[Console]::In.ReadToEnd(); ' +
     'Add-Type -TypeDefinition $cs -Language CSharp -ReferencedAssemblies @("System.dll"); ' +
     "if (-not ('LangchiElevator' -as [type])) { throw 'Add-Type 后 LangchiElevator 类型不存在（可能被 AMSI/受限语言模式拦截）' }; " +
@@ -1111,15 +1128,15 @@ public static class LangchiElevator {
     const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
       { windowsHide: true, env: { ...process.env, LANGCHI_CLSID: g.clsid,
           LANGCHI_CIPHER: cipherBuf.toString('base64') } });
-    let out = ''; let err = '';
+    let out = ''; const errChunks = [];
     const timer = setTimeout(() => { ps.kill(); reject(new Error('Elevation Service 调用超时 30 秒')); }, 30000);
     ps.stdout.on('data', (d) => { out += d; });
-    ps.stderr.on('data', (d) => { err += d; });
+    ps.stderr.on('data', (d) => errChunks.push(d));
     ps.on('error', (e) => { clearTimeout(timer); reject(e); });
     ps.on('close', (code) => {
       clearTimeout(timer);
       if (code === 0 && out.trim()) resolve(Buffer.from(out.trim(), 'base64'));
-      else reject(new Error((err.trim() ||
+      else reject(new Error((decodeWin(Buffer.concat(errChunks)).trim() ||
         `PowerShell 退出码 ${code}`).slice(0, 800)));
     });
     ps.stdin.end(cs);
@@ -1128,54 +1145,37 @@ public static class LangchiElevator {
 function dpapiUnprotect(base64) {
   return new Promise((resolve, reject) => {
     const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-      'Add-Type -AssemblyName System.Security; ' +
+      PS_UTF8 + 'Add-Type -AssemblyName System.Security; ' +
       '$b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); ' +
       '$o=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,' +
       '[System.Security.Cryptography.DataProtectionScope]::CurrentUser); ' +
       '[Console]::Out.Write([Convert]::ToBase64String($o))'],
       { windowsHide: true });
-    let out = ''; let err = '';
+    let out = ''; const errChunks = [];
     ps.stdout.on('data', (d) => { out += d; });
-    ps.stderr.on('data', (d) => { err += d; });
+    ps.stderr.on('data', (d) => errChunks.push(d));
     ps.on('error', reject);
     ps.on('close', (code) => code === 0 && out.trim()
       ? resolve(Buffer.from(out.trim(), 'base64'))
-      : reject(new Error(err || 'DPAPI 解密失败')));
+      : reject(new Error(decodeWin(Buffer.concat(errChunks)).trim() || 'DPAPI 解密失败')));
     ps.stdin.end(base64);
   });
 }
 
-// Windows 共享读复制被 Chrome 锁住的 Cookies 库：PowerShell [IO.File]::Open
-// 带 FileShare.ReadWrite|Delete 打开源文件流式复制；失败再试 esentutl /vss 卷影复制。
+// Windows 共享读复制被 Chrome 锁住的 Cookies 库（v5.0.30 一次排查复制链）：
+// 主路 Node fs 流式复制——libuv 在 Windows 以 FILE_SHARE_READ|WRITE|DELETE
+// 打开源文件，等价 .NET FileStream(FileShare.ReadWrite|Delete)，不经
+// PowerShell（免 AMSI/受限语言/代码页乱码）。逐块读、锁冲突短重试
+// （SQLite 写事务的字节锁是瞬时的）；写临时文件校验后原子改名，
+// 不碰可能被上一轮 DatabaseSync 占着的旧副本。兜底 PowerShell 同共享模式
+// （UTF-8 输出+超时）。esentutl /vss 在真机报 JET_wrnNyi 不可用，已移除，
+// 不再当降级路刷屏。返回 ''=成功，其余是中文失败原因（自检日志用）。
 function copyLockedFile(src, dst) {
-  const psCmd = "$src=$env:LANGCHI_SRC; $dst=$env:LANGCHI_DST; " +
-    "$fs=[IO.File]::Open($src,[IO.FileMode]::Open,[IO.FileAccess]::Read," +
-    "([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); " +
-    "$out=[IO.File]::Create($dst); $fs.CopyTo($out); $out.Close(); $fs.Close()";
-  const tryPs = () => new Promise((resolve) => {
-    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
-      { windowsHide: true, env: { ...process.env, LANGCHI_SRC: src, LANGCHI_DST: dst } });
-    let err = '';
-    ps.stderr.on('data', (d) => { err += d; });
-    ps.on('error', (e) => resolve(e.message));
-    ps.on('close', (code) => resolve(code === 0 && fs.existsSync(dst) && fs.statSync(dst).size > 0
-      ? '' : (err.trim().split(/\r?\n/)[0] || `PowerShell 复制退出码 ${code}`)));
-  });
-  const tryEsentutl = () => new Promise((resolve) => {
-    const es = spawn('esentutl.exe', ['/y', src, '/d', dst, '/vss'], { windowsHide: true });
-    let err = '';
-    es.stderr.on('data', (d) => { err += d; });
-    es.stdout.on('data', (d) => { err += d; });
-    es.on('error', (e) => resolve(e.message));
-    es.on('close', (code) => resolve(fs.existsSync(dst) && fs.statSync(dst).size > 0
-      ? '' : (err.trim().split(/\r?\n/).filter(Boolean).pop() || `esentutl 退出码 ${code}`)));
-  });
-  const validCopy = () => {
+  const validCopy = (f) => {
     try {
-      if (!fs.existsSync(dst) || fs.statSync(dst).size === 0) return false;
-      // Cookies 主库校验 SQLite 文件头，复制到一半/被截断的副本直接判无效重试
+      if (!fs.existsSync(f) || fs.statSync(f).size === 0) return false;
       if (path.basename(src) === 'Cookies') {
-        const fd = fs.openSync(dst, 'r');
+        const fd = fs.openSync(f, 'r');
         const head = Buffer.alloc(16);
         fs.readSync(fd, head, 0, 16, 0);
         fs.closeSync(fd);
@@ -1184,17 +1184,82 @@ function copyLockedFile(src, dst) {
       return true;
     } catch { return false; }
   };
+  const tmp = `${dst}.tmp-${process.pid}-${Date.now()}`;
+  const finish = () => { // 校验过才原子换上，失败清临时文件
+    if (!validCopy(tmp)) { try { fs.unlinkSync(tmp); } catch { /* 无 */ } return false; }
+    try { fs.renameSync(tmp, dst); return true; }
+    catch { // 旧副本被占：先删再改名
+      try { fs.unlinkSync(dst); fs.renameSync(tmp, dst); return true; }
+      catch { try { fs.unlinkSync(tmp); } catch { /* 无 */ } return false; }
+    }
+  };
+  const tryNode = () => new Promise((resolve) => {
+    let srcFd; let dstFd;
+    try {
+      srcFd = fs.openSync(src, 'r'); // Windows 共享读打开，不锁 Chrome
+      dstFd = fs.openSync(tmp, 'w');
+    } catch (e) { resolve(`Node 共享读打开失败：${e.code || ''} ${e.message}`); return; }
+    const buf = Buffer.alloc(256 * 1024);
+    let pos = 0; let lockRetries = 0;
+    const step = () => {
+      let n;
+      try { n = fs.readSync(srcFd, buf, 0, buf.length, pos); }
+      catch (e) {
+        // SQLite 写事务瞬时字节锁（EBUSY/EPERM/EACCES）：原地等一下重读这块
+        if (['EBUSY', 'EPERM', 'EACCES', 'EAGAIN'].includes(e.code) && lockRetries < 20) {
+          lockRetries++;
+          setTimeout(step, 100);
+          return;
+        }
+        cleanup(); resolve(`Node 共享读失败（偏移 ${pos}）：${e.code || ''} ${e.message}`);
+        return;
+      }
+      if (n === 0) { cleanup(); resolve(finish() ? '' : 'Node 共享读副本校验不过'); return; }
+      try { fs.writeSync(dstFd, buf, 0, n, pos); }
+      catch (e) { cleanup(); resolve(`写副本失败：${e.code || ''} ${e.message}`); return; }
+      pos += n;
+      if (pos % (4 * 1024 * 1024) < buf.length) setImmediate(step); // 防大库卡主进程
+      else step();
+    };
+    const cleanup = () => {
+      try { fs.closeSync(srcFd); } catch { /* 已关 */ }
+      try { fs.closeSync(dstFd); } catch { /* 已关 */ }
+    };
+    step();
+  });
+  const tryPs = () => new Promise((resolve) => {
+    const psCmd = PS_UTF8 + "$ErrorActionPreference='Stop'; " +
+      "$src=$env:LANGCHI_SRC; $dst=$env:LANGCHI_DST; " +
+      "$fs=[IO.File]::Open($src,[IO.FileMode]::Open,[IO.FileAccess]::Read," +
+      "([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); " +
+      "try { $out=[IO.File]::Create($dst); try { $fs.CopyTo($out) } " +
+      "finally { $out.Close() } } finally { $fs.Close() }";
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
+      { windowsHide: true, env: { ...process.env, LANGCHI_SRC: src, LANGCHI_DST: dst } });
+    const chunks = [];
+    const timer = setTimeout(() => { ps.kill(); resolve('PowerShell 共享读复制超时 15 秒'); }, 15000);
+    ps.stderr.on('data', (d) => chunks.push(d));
+    ps.on('error', (e) => { clearTimeout(timer); resolve(e.message); });
+    ps.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0 && finish()) resolve('');
+      else {
+        try { fs.unlinkSync(tmp); } catch { /* 无 */ }
+        const err = decodeWin(Buffer.concat(chunks)).trim();
+        resolve(err.split(/\r?\n/).filter(Boolean)[0] || `PowerShell 复制退出码 ${code}`);
+      }
+    });
+  });
   return (async () => {
-    // 浏览器开着时库在持续写入，偶尔复制到不一致状态：整链重试 3 次再降级
     let lastErr = '';
     for (let attempt = 1; attempt <= 3; attempt++) {
-      try { fs.copyFileSync(src, dst); if (validCopy()) return ''; }
-      catch { /* 锁库，走共享读 */ }
-      const e1 = await tryPs();
-      if (!e1 && validCopy()) return '';
-      const e2 = await tryEsentutl();
-      if (!e2 && validCopy()) return '';
-      lastErr = `共享读复制失败（${e1 || '副本校验不过'}）；esentutl 卷影复制也失败（${e2 || '副本校验不过'}）`;
+      try { fs.copyFileSync(src, tmp); if (finish()) return ''; }
+      catch { try { fs.unlinkSync(tmp); } catch { /* 无 */ } /* 锁库，走共享读 */ }
+      const e1 = await tryNode();
+      if (!e1) return '';
+      const e2 = await tryPs();
+      if (!e2) return '';
+      lastErr = `${e1}；PowerShell 兜底也失败（${e2}）`;
       if (attempt < 3) await new Promise((r) => setTimeout(r, 400 * attempt));
     }
     return `${lastErr}（已重试 3 次）`;
@@ -1307,17 +1372,25 @@ async function prepareBrowserCookiesInner() {
     } else {
       appBoundErr = 'Local State 里没有 app_bound_encrypted_key（旧版浏览器）';
     }
-    // 找 Cookies 库：Default 和各 Profile 里取最新修改的
+    // 找 Cookies 库：优先 Local State 里 last_used/last_active_profiles
+    // （用户实际在用的 Profile，如 Profile 2），再按主库+-wal 最新修改排序；
+    // 逐个候选试，第一个复制/校验/查询成功的用，不押注单个 Profile。
     stage = '找 Cookies 库文件';
+    const prof = (localState.profile || {});
+    const preferred = [prof.last_used, ...(prof.last_active_profiles || [])].filter(Boolean);
     const candidates = [];
     for (const name of fs.readdirSync(userDataDir)) {
-      if (name !== 'Default' && !/^Profile /.test(name)) continue;
+      if (name !== 'Default' && !/^Profile /.test(name) && name !== 'Guest Profile') continue;
       const f = path.join(userDataDir, name, 'Network', 'Cookies');
-      try { candidates.push({ f, m: fs.statSync(f).mtimeMs }); } catch { /* 无 */ }
+      try {
+        let m = fs.statSync(f).mtimeMs;
+        try { m = Math.max(m, fs.statSync(f + '-wal').mtimeMs); } catch { /* 无 wal */ }
+        const rank = preferred.indexOf(name);
+        candidates.push({ f, name, m, rank: rank === -1 ? 99 : rank });
+      } catch { /* 无 */ }
     }
     if (!candidates.length) throw new Error('没找到 Cookies 库（浏览器没装或没登录过）');
-    candidates.sort((a, b) => b.m - a.m);
-    const dbSrc = candidates[0].f;
+    candidates.sort((a, b) => a.rank - b.rank || b.m - a.m);
     const dbCopy = path.join(userData(), 'cookies-db-copy.sqlite');
     fs.mkdirSync(userData(), { recursive: true });
     stage = '复制 Cookies 库';
@@ -1326,13 +1399,17 @@ async function prepareBrowserCookiesInner() {
     // 复制+完整性校验+查询整段重试：浏览器正写入时副本可能不一致，
     // quick_check 不过就重新复制，最多 3 次，失败原因逐次写日志再降级。
     for (let attempt = 1; attempt <= 3 && !rows; attempt++) {
+      const cand = candidates[Math.min(attempt - 1, candidates.length - 1)];
+      const dbSrc = cand.f;
+      log(`Cookies 现读自检：试 Profile「${cand.name}」（第 ${attempt} 次，候选 ${candidates.map((c) => c.name).join('/')}）`);
       const copyErr = await copyCookieDbSet(dbSrc, dbCopy);
       if (copyErr) { lastDbErr = copyErr; }
       else {
+        let db = null;
         try {
           stage = '读 Cookies 数据库';
           // 副本以读写打开：让 SQLite 回放 -wal 里的最新登录状态
-          const db = new DatabaseSync(dbCopy);
+          db = new DatabaseSync(dbCopy);
           const check = db.prepare('PRAGMA quick_check').get();
           const checkVal = check ? Object.values(check)[0] : '';
           if (checkVal !== 'ok') throw new Error(`副本完整性校验不过（${checkVal}）`);
@@ -1341,8 +1418,8 @@ async function prepareBrowserCookiesInner() {
             "SELECT host_key, name, value, encrypted_value, path, CAST(expires_utc AS TEXT) AS expires_utc, is_secure, is_httponly " +
             "FROM cookies WHERE host_key LIKE '%youtube.com' OR host_key LIKE '%google.com' " +
             "OR host_key LIKE '%tiktok.com'").all();
-          db.close();
-        } catch (e) { lastDbErr = e.message; }
+          db.close(); db = null;
+        } catch (e) { lastDbErr = e.message; try { if (db) db.close(); } catch { /* 已关 */ } }
       }
       if (!rows && attempt < 3) {
         log(`Cookies 库复制/校验第 ${attempt} 次失败（${lastDbErr}），重试`);
@@ -1390,7 +1467,9 @@ async function prepareBrowserCookiesInner() {
         '。降级原有方式；Cookies 改「文件」导入 cookies.txt，或换节点 IP');
       return false;
     }
-    fs.writeFileSync(browserCookiesFile(), toNetscape(cookies), 'utf8');
+    const ckTmp = browserCookiesFile() + '.tmp';
+    fs.writeFileSync(ckTmp, toNetscape(cookies), 'utf8');
+    fs.renameSync(ckTmp, browserCookiesFile()); // 原子换上，下载中读到的不截断
     browserCookiesAt = Date.now();
     checkLoginCookies(cookies, browser);
     log(`已现读 ${browser} 登录 Cookies ${cookies.length} 条` +

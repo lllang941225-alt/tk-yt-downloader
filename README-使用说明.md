@@ -1,11 +1,11 @@
-# 浪驰下载器 v5.0.29（Electron 版）
+# 浪驰下载器 v5.0.30（Electron 版）
 
 界面与「muse 浪潮专用多开」同风格：macOS 毛玻璃窗口、红黄绿按钮、圆角卡片，
 右上角可切换六套主题（macOS 毛玻璃 / 薰衣草云朵 / 草莓奶油 / 抹茶奶油 / 蜂蜜黄油 / 咖啡拿铁）。
 
 ## 下载与使用（免组装）
 
-到 Releases 下载 `langchi-downloader-windows-portable-v5.0.29.zip`，
+到 Releases 下载 `langchi-downloader-windows-portable-v5.0.30.zip`，
 解压到英文路径（如 `E:\langchi-downloader`），双击 `LangchiDownloader.exe`。
 首次运行点「提取」或「直接下载」时自动下载引擎（yt-dlp + ffmpeg + QuickJS，约 110MB，
 需要能连 GitHub，开 v2rayN TUN 即可），之后直接用。
@@ -31,6 +31,10 @@ v5 之后的新版本在软件内在线更新。
 
 - 无代码签名，首次打开 Windows SmartScreen 可能拦截，点「更多信息 → 仍要运行」。
 - 批量扒主页别太猛，防平台限流。
+
+## v5.0.30 Cookies 复制链修复
+
+真机日志：共享读复制失败且中文乱码、esentutl 卷影复制报 JET_wrnNyi 不可用、yt-dlp 反复报 Could not copy Chrome cookie database。现改：复制主路走软件内共享读流式复制（等价 FileShare.ReadWrite|Delete，不经 PowerShell），锁冲突短重试、写临时文件校验后原子改名；PowerShell 仅兜底且强制 UTF-8 输出、15 秒超时，子进程中文日志按 UTF-8/GBK 正确解码不再乱码；esentutl 移除。Chrome/Edge 只用自行现读解密的 Cookies 文件，绝不走 yt-dlp --cookies-from-browser 复制路径，现读失败就不用 Cookies 降级并在日志写清。Profile 按 Local State 的 last_used/last_active 优先（如 Profile 2）再按最新修改排序，逐个候选试并在日志打自检行。
 
 ## v5.0.29 开着浏览器也能下载 + Cookies 过期明确提示
 Cookies 现读改主库+-wal 一起共享复制（浏览器开着时最新登录状态在 -wal 里，只复制主库会读到旧状态报过期），副本做 SQLite 完整性校验、失败自动重试 3 次、降级日志写清原因，不用关 Chrome/Edge。现读后校验 YouTube/TikTok 登录 Cookies 是否存在/过期：没登录或已过期时日志明确提示去 Chrome 打开 youtube.com 重新登录，不再只报过期。右键菜单「打开来源网页」（CR 式）：用系统默认浏览器打开该视频源地址，用户在 Chrome 登录/刷新后回软件点继续/重试即可，下载时现读最新 Cookies；不再用内置登录窗口捕获。
